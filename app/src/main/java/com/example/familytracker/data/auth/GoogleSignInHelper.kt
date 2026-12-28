@@ -1,6 +1,9 @@
 package com.example.familytracker.data.auth
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
+import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
@@ -24,12 +27,17 @@ object GoogleSignInHelper {
 
     fun isGoogleOAuthConfigured(): Boolean = BuildConfig.GOOGLE_WEB_CLIENT_ID.isNotBlank()
 
+    suspend fun clearCredentialState(context: Context) {
+        runCatching {
+            CredentialManager.create(context).clearCredentialState(ClearCredentialStateRequest())
+        }
+    }
+
     /**
      * Launches Android Credential Manager using Google's explicit "Sign in with Google"
-     * account-picker flow (`GetSignInWithGoogleOption`), which reliably shows all Google
-     * accounts on the device instead of passive One Tap.
+     * account-picker flow (`GetSignInWithGoogleOption`), ensuring an Activity context is used.
      */
-    suspend fun requestGoogleIdToken(activityContext: Context): Result<GoogleSignInToken> {
+    suspend fun requestGoogleIdToken(context: Context): Result<GoogleSignInToken> {
         val webClientId = BuildConfig.GOOGLE_WEB_CLIENT_ID.trim()
         if (webClientId.isBlank()) {
             return Result.failure(
@@ -37,6 +45,7 @@ object GoogleSignInHelper {
             )
         }
 
+        val activityContext = context.findActivity() ?: context
         val rawNonce = UUID.randomUUID().toString()
         val hashedNonce = sha256Hex(rawNonce)
 
@@ -71,8 +80,15 @@ object GoogleSignInHelper {
             } else {
                 Result.failure(IllegalStateException("Unexpected credential type returned."))
             }
-        } catch (_: GetCredentialCancellationException) {
-            Result.failure(IllegalStateException("Google sign-in was cancelled."))
+        } catch (e: GetCredentialCancellationException) {
+            val detail = e.errorMessage?.toString()?.takeIf { it.isNotBlank() }
+                ?: e.message?.takeIf { it.isNotBlank() }
+            Result.failure(
+                IllegalStateException(
+                    if (detail != null) "Google sign-in was cancelled ($detail)."
+                    else "Google sign-in was cancelled."
+                )
+            )
         } catch (e: NoCredentialException) {
             val detail = e.errorMessage?.toString()?.takeIf { it.isNotBlank() }
                 ?: e.message?.takeIf { it.isNotBlank() }
@@ -81,7 +97,6 @@ object GoogleSignInHelper {
                     buildString {
                         append("Google account picker could not return a credential.")
                         if (detail != null) append(" ($detail)")
-                        append(" Check that your email is added under Test Users in Google Cloud OAuth Consent Screen.")
                     }
                 )
             )
@@ -92,6 +107,15 @@ object GoogleSignInHelper {
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    private fun Context.findActivity(): Activity? {
+        var current: Context? = this
+        while (current is ContextWrapper) {
+            if (current is Activity) return current
+            current = current.baseContext
+        }
+        return null
     }
 
     private fun sha256Hex(input: String): String {

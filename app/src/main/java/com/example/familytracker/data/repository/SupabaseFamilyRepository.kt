@@ -694,6 +694,7 @@ class SupabaseFamilyRepository @Inject constructor(
     override suspend fun signOut() {
         detachRealtime()
         runCatching { supabase.auth.signOut() }
+        com.example.familytracker.data.auth.GoogleSignInHelper.clearCredentialState(context)
         _members.value = emptyList()
         _sessionState.update {
             it.copy(
