@@ -237,6 +237,21 @@ begin
 end;
 $$;
 
+create or replace function public.delete_family_group(p_family_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+    if not public.is_family_admin(p_family_id) then
+        raise exception 'Only the family Admin can delete the family group';
+    end if;
+
+    delete from public.families where id = p_family_id;
+end;
+$$;
+
 -- 4. Row-Level Security (RLS) Policies ----------------------------------------
 
 alter table public.families enable row level security;
@@ -245,10 +260,14 @@ alter table public.invites enable row level security;
 alter table public.live_locations enable row level security;
 alter table public.location_history enable row level security;
 
--- families: only family members can read
+-- families: only family members can read; only Admin can delete
 drop policy if exists "families_select_members" on public.families;
 create policy "families_select_members" on public.families
     for select using (public.is_family_member(id));
+
+drop policy if exists "families_delete_admin" on public.families;
+create policy "families_delete_admin" on public.families
+    for delete using (public.is_family_admin(id));
 
 -- family_members: members read their family; users update own privacy flags without changing role; Admin removes members or user leaves
 drop policy if exists "members_select_family" on public.family_members;

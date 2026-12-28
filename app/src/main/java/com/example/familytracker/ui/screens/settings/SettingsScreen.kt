@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.InstallMobile
@@ -233,6 +234,20 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
+    fun deleteFamily(onDeleted: () -> Unit) {
+        viewModelScope.launch {
+            photoError = null
+            serviceController.stopTracking()
+            val result = repository.deleteFamily()
+            result.fold(
+                onSuccess = { onDeleted() },
+                onFailure = { err ->
+                    photoError = err.message ?: "Could not delete family group. Make sure delete_family_group SQL is run in Supabase."
+                }
+            )
+        }
+    }
+
     fun resetPreviewState() {
         viewModelScope.launch { repository.setPreviewState(ScreenPreviewState.LIVE) }
     }
@@ -299,6 +314,7 @@ fun SettingsRoute(
         onSetThemeMode = viewModel::setThemeMode,
         onSignOut = { viewModel.signOut(onSignedOut) },
         onLeaveFamily = { viewModel.leaveFamily(onLeftFamily) },
+        onDeleteFamily = { viewModel.deleteFamily(onLeftFamily) },
         onResetPreviewState = viewModel::resetPreviewState
     )
 }
@@ -314,6 +330,7 @@ fun SettingsScreen(
     onSignOut: () -> Unit,
     onLeaveFamily: () -> Unit,
     modifier: Modifier = Modifier,
+    onDeleteFamily: () -> Unit = {},
     currentUser: FamilyMember? = null,
     isTrackingRunning: Boolean = false,
     isOnline: Boolean = true,
@@ -337,7 +354,41 @@ fun SettingsScreen(
     val context = LocalContext.current
     var showSignOutDialog by remember { mutableStateOf(false) }
     var showLeaveFamilyDialog by remember { mutableStateOf(false) }
+    var showDeleteFamilyDialog by remember { mutableStateOf(false) }
     val ext = FamTheme.colors
+
+    if (showDeleteFamilyDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteFamilyDialog = false },
+            shape = RoundedCornerShape(24.dp),
+            title = { Text("Delete ${session.familyName}?", style = MaterialTheme.typography.headlineSmall) },
+            text = {
+                Text(
+                    "This permanently deletes the entire family group, removes all members, cancels all invite QR codes, and deletes all live and 30-day route history. This cannot be undone.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteFamilyDialog = false
+                        onDeleteFamily()
+                    }
+                ) {
+                    Text(
+                        "Delete permanently",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteFamilyDialog = false }) {
+                    Text("Cancel", style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        )
+    }
 
     if (showSignOutDialog) {
         AlertDialog(
@@ -924,6 +975,14 @@ fun SettingsScreen(
                                 isDestructive = true,
                                 onClick = { showLeaveFamilyDialog = true }
                             )
+                            if (session.currentUserRole == FamilyRole.ADMIN && session.hasJoinedFamily) {
+                                SecondaryButton(
+                                    text = "Delete ${session.familyName.ifBlank { "Family" }} Group",
+                                    leadingIcon = Icons.Rounded.DeleteForever,
+                                    isDestructive = true,
+                                    onClick = { showDeleteFamilyDialog = true }
+                                )
+                            }
                         }
                     }
 

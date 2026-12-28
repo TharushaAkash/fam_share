@@ -51,6 +51,9 @@ class FakeFamilyRepository @Inject constructor(
 
     override val isLiveCloudBackend: Boolean = false
 
+    private val _isSessionHydrated = MutableStateFlow(false)
+    override val isSessionHydrated: StateFlow<Boolean> = _isSessionHydrated.asStateFlow()
+
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private object Keys {
@@ -118,6 +121,7 @@ class FakeFamilyRepository @Inject constructor(
                     )
                 }
                 syncCurrentUserMemberFlags(paused = paused, historyVisible = histVis)
+                _isSessionHydrated.value = true
             }
         }
 
@@ -412,6 +416,11 @@ class FakeFamilyRepository @Inject constructor(
         context.dataStore.edit {
             it[Keys.JOINED_FAMILY] = false
         }
+    }
+
+    override suspend fun deleteFamily(): Result<Unit> {
+        leaveFamily()
+        return Result.success(Unit)
     }
 
     override suspend fun resetToOnboarding() {

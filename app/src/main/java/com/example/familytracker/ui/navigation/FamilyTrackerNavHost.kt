@@ -7,15 +7,21 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.FamilyRestroom
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
@@ -47,6 +53,7 @@ import javax.inject.Inject
 class RootNavViewModel @Inject constructor(
     private val repository: FamilyRepository
 ) : ViewModel() {
+    val isSessionHydrated = repository.isSessionHydrated
     val session = repository.sessionState
 
     fun setPreviewState(state: ScreenPreviewState) {
@@ -59,8 +66,36 @@ fun FamilyTrackerNavHost(
     modifier: Modifier = Modifier,
     viewModel: RootNavViewModel = hiltViewModel()
 ) {
-    val navController = rememberNavController()
+    val isHydrated by viewModel.isSessionHydrated.collectAsStateWithLifecycle()
     val session by viewModel.session.collectAsStateWithLifecycle()
+
+    // Wait ~20ms for DataStore hydration before mounting NavHost so cold starts never flash Setup/Sign-In
+    if (!isHydrated) {
+        Box(
+            modifier = modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(72.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.FamilyRestroom,
+                    contentDescription = "Loading FamShare",
+                    tint = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier.size(36.dp)
+                )
+            }
+        }
+        return
+    }
+
+    val navController = rememberNavController()
     val reduceMotion = rememberReducedMotion()
 
     val startDestination: Any = remember {

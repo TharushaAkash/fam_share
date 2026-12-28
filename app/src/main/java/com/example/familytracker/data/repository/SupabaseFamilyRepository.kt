@@ -97,7 +97,15 @@ class SupabaseFamilyRepository @Inject constructor(
 
     private object Keys {
         val ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
+        val SIGNED_IN = booleanPreferencesKey("signed_in")
+        val HAS_JOINED_FAMILY = booleanPreferencesKey("has_joined_family")
+        val FAMILY_ID = stringPreferencesKey("family_id")
+        val FAMILY_NAME = stringPreferencesKey("family_name")
+        val USER_ROLE = stringPreferencesKey("user_role")
+        val CURRENT_UID = stringPreferencesKey("current_uid")
         val PERMISSIONS_DONE = booleanPreferencesKey("permissions_done")
+        val SHARING_PAUSED = booleanPreferencesKey("sharing_paused")
+        val HISTORY_VISIBLE = booleanPreferencesKey("history_visible")
         val DISPLAY_NAME = stringPreferencesKey("display_name")
         val PHOTO_URL = stringPreferencesKey("photo_url")
         val IS_CHILD = booleanPreferencesKey("is_child")
@@ -105,6 +113,9 @@ class SupabaseFamilyRepository @Inject constructor(
         val MAP_STYLE_MODE = stringPreferencesKey("map_style_mode")
         val SHOW_STATE_PILL = booleanPreferencesKey("show_state_pill")
     }
+
+    private val _isSessionHydrated = MutableStateFlow(false)
+    override val isSessionHydrated: StateFlow<Boolean> = _isSessionHydrated.asStateFlow()
 
     private val _sessionState = MutableStateFlow(UserSessionState(showFloatingStatePill = false))
     override val sessionState: StateFlow<UserSessionState> = _sessionState.asStateFlow()
@@ -139,7 +150,7 @@ class SupabaseFamilyRepository @Inject constructor(
     )
 
     init {
-        // Hydrate local DataStore preferences
+        // Hydrate full persisted session snapshot from DataStore immediately on cold start
         repoScope.launch {
             context.supabasePrefsStore.data.collect { prefs ->
                 cachedDisplayName = prefs[Keys.DISPLAY_NAME] ?: cachedDisplayName
@@ -152,21 +163,39 @@ class SupabaseFamilyRepository @Inject constructor(
                 val mapStyle = prefs[Keys.MAP_STYLE_MODE]?.let {
                     runCatching { MapStyleMode.valueOf(it) }.getOrNull()
                 } ?: MapStyleMode.AUTO
+                val savedRole = prefs[Keys.USER_ROLE]?.let {
+                    runCatching { FamilyRole.valueOf(it) }.getOrNull()
+                } ?: FamilyRole.MEMBER
+
+                val persistedSignedIn = prefs[Keys.SIGNED_IN] ?: false
+                val persistedJoined = prefs[Keys.HAS_JOINED_FAMILY] ?: false
+                val persistedFamId = prefs[Keys.FAMILY_ID].orEmpty()
+                val persistedFamName = prefs[Keys.FAMILY_NAME].orEmpty()
+                val persistedUid = prefs[Keys.CURRENT_UID].orEmpty()
 
                 _sessionState.update { current ->
                     current.copy(
                         hasCompletedOnboarding = prefs[Keys.ONBOARDING_DONE] ?: current.hasCompletedOnboarding,
+                        isSignedIn = if (_isSessionHydrated.value) current.isSignedIn else persistedSignedIn,
+                        hasJoinedFamily = if (_isSessionHydrated.value) current.hasJoinedFamily else persistedJoined,
+                        familyId = if (_isSessionHydrated.value) current.familyId else persistedFamId,
+                        familyName = if (_isSessionHydrated.value) current.familyName else persistedFamName,
+                        currentUserUid = if (_isSessionHydrated.value) current.currentUserUid else persistedUid,
+                        currentUserRole = if (_isSessionHydrated.value) current.currentUserRole else savedRole,
                         hasCompletedPermissions = prefs[Keys.PERMISSIONS_DONE] ?: current.hasCompletedPermissions,
+                        isSharingPaused = prefs[Keys.SHARING_PAUSED] ?: current.isSharingPaused,
+                        isHistoryVisible = prefs[Keys.HISTORY_VISIBLE] ?: current.isHistoryVisible,
                         isChildSession = cachedIsChild,
                         themeMode = theme,
                         mapStyleMode = mapStyle,
                         showFloatingStatePill = prefs[Keys.SHOW_STATE_PILL] ?: false
                     )
                 }
+                _isSessionHydrated.value = true
             }
         }
 
-        // Observe Supabase Auth session status automatically across cold starts
+        // Observe Supabase Auth session status without wiping cached session during offline/initializing states
         repoScope.launch {
             if (BuildConfig.SUPABASE_URL.isBlank() || BuildConfig.SUPABASE_ANON_KEY.isBlank()) return@launch
             supabase.auth.sessionStatus.collect { status ->
@@ -176,15 +205,18 @@ class SupabaseFamilyRepository @Inject constructor(
                         hydrateAuthenticatedUser(uid)
                     }
                     is SessionStatus.NotAuthenticated -> {
-                        detachRealtime()
-                        _members.value = emptyList()
-                        _sessionState.update {
-                            it.copy(
-                                isSignedIn = false,
-                                hasJoinedFamily = false,
-                                familyId = "",
-                                familyName = ""
-                            )
+                        if (status.isSignOut) {
+                            detachRealtime()
+                            _members.value = emptyList()
+                            clearPersistedAuthAndFamily()
+                            _sessionState.update {
+                                it.copy(
+                                    isSignedIn = false,
+                                    hasJoinedFamily = false,
+                                    familyId = "",
+                                    familyName = ""
+                                )
+                            }
                         }
                     }
                     else -> Unit
@@ -209,6 +241,36 @@ class SupabaseFamilyRepository @Inject constructor(
         }
     }
 
+    private suspend fun persistSessionSnapshot(
+        signedIn: Boolean,
+        joinedFamily: Boolean,
+        familyId: String,
+        familyName: String,
+        role: FamilyRole,
+        uid: String,
+        isChild: Boolean
+    ) {
+        context.supabasePrefsStore.edit {
+            it[Keys.SIGNED_IN] = signedIn
+            it[Keys.HAS_JOINED_FAMILY] = joinedFamily
+            it[Keys.FAMILY_ID] = familyId
+            it[Keys.FAMILY_NAME] = familyName
+            it[Keys.USER_ROLE] = role.name
+            it[Keys.CURRENT_UID] = uid
+            it[Keys.IS_CHILD] = isChild
+        }
+    }
+
+    private suspend fun clearPersistedAuthAndFamily() {
+        context.supabasePrefsStore.edit {
+            it[Keys.SIGNED_IN] = false
+            it[Keys.HAS_JOINED_FAMILY] = false
+            it[Keys.FAMILY_ID] = ""
+            it[Keys.FAMILY_NAME] = ""
+            it[Keys.CURRENT_UID] = ""
+        }
+    }
+
     private suspend fun hydrateAuthenticatedUser(uid: String) {
         _sessionState.update {
             it.copy(
@@ -216,14 +278,24 @@ class SupabaseFamilyRepository @Inject constructor(
                 currentUserUid = uid
             )
         }
+        context.supabasePrefsStore.edit {
+            it[Keys.SIGNED_IN] = true
+            it[Keys.CURRENT_UID] = uid
+        }
 
-        val myMemberships = runCatching {
+        // If offline on cold start, keep persisted family membership intact instead of resetting to FamilySetup
+        if (!connectivityMonitor.isOnlineNow()) return
+
+        val myMembershipsResult = runCatching {
             supabase.postgrest.from("family_members")
                 .select {
                     filter { eq("user_id", uid) }
                 }
                 .decodeList<FamilyMemberRowDto>()
-        }.getOrDefault(emptyList())
+        }
+
+        // If network request failed transiently, preserve cached session
+        val myMemberships = myMembershipsResult.getOrNull() ?: return
 
         val membership = myMemberships.firstOrNull()
         if (membership != null) {
@@ -235,6 +307,7 @@ class SupabaseFamilyRepository @Inject constructor(
                     .decodeSingle<FamilyRowDto>()
             }.getOrNull()
 
+            val famName = famRow?.name ?: _sessionState.value.familyName.ifBlank { "My Family" }
             val role = if (membership.role.equals("admin", ignoreCase = true)) {
                 FamilyRole.ADMIN
             } else {
@@ -245,13 +318,22 @@ class SupabaseFamilyRepository @Inject constructor(
                 it.copy(
                     hasJoinedFamily = true,
                     familyId = membership.familyId,
-                    familyName = famRow?.name ?: "My Family",
+                    familyName = famName,
                     currentUserRole = role,
                     isChildSession = membership.isChild,
                     isSharingPaused = !membership.sharing,
                     isHistoryVisible = membership.historyVisible
                 )
             }
+            persistSessionSnapshot(
+                signedIn = true,
+                joinedFamily = true,
+                familyId = membership.familyId,
+                familyName = famName,
+                role = role,
+                uid = uid,
+                isChild = membership.isChild
+            )
 
             refreshFamilyRosterAndLocations(membership.familyId)
             attachRealtime(membership.familyId)
@@ -262,6 +344,15 @@ class SupabaseFamilyRepository @Inject constructor(
         } else {
             detachRealtime()
             _members.value = emptyList()
+            persistSessionSnapshot(
+                signedIn = true,
+                joinedFamily = false,
+                familyId = "",
+                familyName = "",
+                role = FamilyRole.MEMBER,
+                uid = uid,
+                isChild = cachedIsChild
+            )
             _sessionState.update {
                 it.copy(
                     hasJoinedFamily = false,
@@ -517,6 +608,15 @@ class SupabaseFamilyRepository @Inject constructor(
                     isChildSession = false
                 )
             }
+            persistSessionSnapshot(
+                signedIn = true,
+                joinedFamily = true,
+                familyId = response.familyId,
+                familyName = response.familyName,
+                role = FamilyRole.ADMIN,
+                uid = supabase.auth.currentUserOrNull()?.id.orEmpty(),
+                isChild = false
+            )
 
             refreshFamilyRosterAndLocations(response.familyId)
             attachRealtime(response.familyId)
@@ -550,6 +650,15 @@ class SupabaseFamilyRepository @Inject constructor(
                     isChildSession = isChild
                 )
             }
+            persistSessionSnapshot(
+                signedIn = true,
+                joinedFamily = true,
+                familyId = response.familyId,
+                familyName = response.familyName,
+                role = FamilyRole.MEMBER,
+                uid = supabase.auth.currentUserOrNull()?.id.orEmpty(),
+                isChild = isChild
+            )
 
             refreshFamilyRosterAndLocations(response.familyId)
             attachRealtime(response.familyId)
@@ -695,6 +804,7 @@ class SupabaseFamilyRepository @Inject constructor(
         detachRealtime()
         runCatching { supabase.auth.signOut() }
         com.example.familytracker.data.auth.GoogleSignInHelper.clearCredentialState(context)
+        clearPersistedAuthAndFamily()
         _members.value = emptyList()
         _sessionState.update {
             it.copy(
@@ -728,6 +838,11 @@ class SupabaseFamilyRepository @Inject constructor(
                 }
             }
         }
+        context.supabasePrefsStore.edit {
+            it[Keys.HAS_JOINED_FAMILY] = false
+            it[Keys.FAMILY_ID] = ""
+            it[Keys.FAMILY_NAME] = ""
+        }
         _members.value = emptyList()
         _sessionState.update {
             it.copy(
@@ -736,6 +851,44 @@ class SupabaseFamilyRepository @Inject constructor(
                 familyName = "",
                 previewState = ScreenPreviewState.LIVE
             )
+        }
+    }
+
+    override suspend fun deleteFamily(): Result<Unit> {
+        val famId = _sessionState.value.familyId.takeIf { it.isNotBlank() }
+            ?: return Result.failure(IllegalStateException("No active family group to delete."))
+        if (_sessionState.value.currentUserRole != FamilyRole.ADMIN) {
+            return Result.failure(IllegalStateException("Only the family Admin can delete the family group."))
+        }
+
+        return runCatching {
+            val rpcResult = runCatching {
+                supabase.postgrest.rpc(
+                    function = "delete_family_group",
+                    parameters = buildJsonObject { put("p_family_id", famId) }
+                )
+            }
+            if (rpcResult.isFailure) {
+                supabase.postgrest.from("families").delete {
+                    filter { eq("id", famId) }
+                }
+            }
+
+            detachRealtime()
+            context.supabasePrefsStore.edit {
+                it[Keys.HAS_JOINED_FAMILY] = false
+                it[Keys.FAMILY_ID] = ""
+                it[Keys.FAMILY_NAME] = ""
+            }
+            _members.value = emptyList()
+            _sessionState.update {
+                it.copy(
+                    hasJoinedFamily = false,
+                    familyId = "",
+                    familyName = "",
+                    previewState = ScreenPreviewState.LIVE
+                )
+            }
         }
     }
 

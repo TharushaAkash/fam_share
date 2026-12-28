@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 
 interface FamilyRepository {
     val isLiveCloudBackend: Boolean
+    val isSessionHydrated: StateFlow<Boolean>
     val sessionState: StateFlow<UserSessionState>
     val members: StateFlow<List<FamilyMember>>
     val permissionSteps: StateFlow<List<PermissionStepItem>>
@@ -51,6 +52,7 @@ interface FamilyRepository {
     suspend fun setCurrentUserRoleForDemo(role: FamilyRole, isChild: Boolean)
     suspend fun signOut()
     suspend fun leaveFamily()
+    suspend fun deleteFamily(): Result<Unit>
     suspend fun resetToOnboarding()
 
     fun getDateStrip(memberUid: String): List<DateStripDay>
