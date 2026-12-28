@@ -1,0 +1,841 @@
+package com.example.familytracker.data.repository
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.example.familytracker.BuildConfig
+import com.example.familytracker.data.device.ConnectivityMonitor
+import com.example.familytracker.data.device.DeviceStatusMonitor
+import com.example.familytracker.data.device.PlaceNameResolver
+import com.example.familytracker.data.local.dao.LocationDao
+import com.example.familytracker.data.local.entity.CachedHistoryPointEntity
+import com.example.familytracker.data.remote.InviteQrParser
+import com.example.familytracker.data.remote.SupabaseClientHolder
+import com.example.familytracker.data.remote.dto.CreateFamilyRpcResponse
+import com.example.familytracker.data.remote.dto.FamilyMemberRowDto
+import com.example.familytracker.data.remote.dto.FamilyRowDto
+import com.example.familytracker.data.remote.dto.JoinFamilyRpcResponse
+import com.example.familytracker.data.remote.dto.LiveLocationRowDto
+import com.example.familytracker.data.remote.dto.LocationHistoryRowDto
+import com.example.familytracker.data.remote.dto.RegenerateInviteRpcResponse
+import com.example.familytracker.domain.RouteTimelineBuilder
+import com.example.familytracker.domain.model.AppThemeMode
+import com.example.familytracker.domain.model.DateStripDay
+import com.example.familytracker.domain.model.DayRouteHistory
+import com.example.familytracker.domain.model.FamilyMember
+import com.example.familytracker.domain.model.FamilyRole
+import com.example.familytracker.domain.model.InviteCode
+import com.example.familytracker.domain.model.MapStyleMode
+import com.example.familytracker.domain.model.MemberStatus
+import com.example.familytracker.domain.model.PermissionStepId
+import com.example.familytracker.domain.model.PermissionStepItem
+import com.example.familytracker.domain.model.RoutePoint
+import com.example.familytracker.domain.model.ScreenPreviewState
+import com.example.familytracker.domain.model.UserSessionState
+import dagger.hilt.android.qualifiers.ApplicationContext
+import io.github.jan.supabase.SupabaseClient
+import io.github.jan.supabase.auth.auth
+import io.github.jan.supabase.auth.providers.Google
+import io.github.jan.supabase.auth.providers.builtin.IDToken
+import io.github.jan.supabase.auth.status.SessionStatus
+import io.github.jan.supabase.postgrest.postgrest
+import io.github.jan.supabase.realtime.PostgresAction
+import io.github.jan.supabase.realtime.RealtimeChannel
+import io.github.jan.supabase.realtime.channel
+import io.github.jan.supabase.realtime.postgresChangeFlow
+import io.github.jan.supabase.realtime.realtime
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.TextStyle
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlin.math.abs
+
+private val Context.supabasePrefsStore: DataStore<Preferences> by preferencesDataStore(name = "famshare_supabase_prefs")
+
+@Singleton
+class SupabaseFamilyRepository @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val deviceStatusMonitor: DeviceStatusMonitor,
+    private val connectivityMonitor: ConnectivityMonitor,
+    private val placeNameResolver: PlaceNameResolver,
+    private val locationDao: LocationDao,
+    private val supabaseHolder: SupabaseClientHolder
+) : FamilyRepository {
+
+    override val isLiveCloudBackend: Boolean = true
+
+    private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val supabase: SupabaseClient
+        get() = supabaseHolder.client
+
+    private object Keys {
+        val ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
+        val PERMISSIONS_DONE = booleanPreferencesKey("permissions_done")
+        val DISPLAY_NAME = stringPreferencesKey("display_name")
+        val PHOTO_URL = stringPreferencesKey("photo_url")
+        val IS_CHILD = booleanPreferencesKey("is_child")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
+        val MAP_STYLE_MODE = stringPreferencesKey("map_style_mode")
+        val SHOW_STATE_PILL = booleanPreferencesKey("show_state_pill")
+    }
+
+    private val _sessionState = MutableStateFlow(UserSessionState(showFloatingStatePill = false))
+    override val sessionState: StateFlow<UserSessionState> = _sessionState.asStateFlow()
+
+    private val _members = MutableStateFlow<List<FamilyMember>>(emptyList())
+    override val members: StateFlow<List<FamilyMember>> = _members.asStateFlow()
+
+    private val _permissionSteps = MutableStateFlow(deviceStatusMonitor.buildRealPermissionSteps())
+    override val permissionSteps: StateFlow<List<PermissionStepItem>> = _permissionSteps.asStateFlow()
+
+    private val _activeInvite = MutableStateFlow(
+        InviteCode(
+            code = "------",
+            familyId = "",
+            familyName = "",
+            expiresAtEpochMs = 0L,
+            remainingSeconds = 0
+        )
+    )
+    override val activeInvite: StateFlow<InviteCode> = _activeInvite.asStateFlow()
+
+    private var cachedDisplayName: String = "Family Member"
+    private var cachedPhotoUrl: String? = null
+    private var cachedIsChild: Boolean = false
+
+    private var activeChannel: RealtimeChannel? = null
+    private var realtimeJob: Job? = null
+    private var activeFamilyObserved: String? = null
+
+    private val avatarPalette = listOf(
+        0xFF2563EB, 0xFF4F46E5, 0xFF7C3AED, 0xFFD97706, 0xFFE11D48, 0xFF0284C7
+    )
+
+    init {
+        // Hydrate local DataStore preferences
+        repoScope.launch {
+            context.supabasePrefsStore.data.collect { prefs ->
+                cachedDisplayName = prefs[Keys.DISPLAY_NAME] ?: cachedDisplayName
+                cachedPhotoUrl = prefs[Keys.PHOTO_URL]
+                cachedIsChild = prefs[Keys.IS_CHILD] ?: false
+
+                val theme = prefs[Keys.THEME_MODE]?.let {
+                    runCatching { AppThemeMode.valueOf(it) }.getOrNull()
+                } ?: AppThemeMode.SYSTEM
+                val mapStyle = prefs[Keys.MAP_STYLE_MODE]?.let {
+                    runCatching { MapStyleMode.valueOf(it) }.getOrNull()
+                } ?: MapStyleMode.AUTO
+
+                _sessionState.update { current ->
+                    current.copy(
+                        hasCompletedOnboarding = prefs[Keys.ONBOARDING_DONE] ?: current.hasCompletedOnboarding,
+                        hasCompletedPermissions = prefs[Keys.PERMISSIONS_DONE] ?: current.hasCompletedPermissions,
+                        isChildSession = cachedIsChild,
+                        themeMode = theme,
+                        mapStyleMode = mapStyle,
+                        showFloatingStatePill = prefs[Keys.SHOW_STATE_PILL] ?: false
+                    )
+                }
+            }
+        }
+
+        // Observe Supabase Auth session status automatically across cold starts
+        repoScope.launch {
+            if (BuildConfig.SUPABASE_URL.isBlank() || BuildConfig.SUPABASE_ANON_KEY.isBlank()) return@launch
+            supabase.auth.sessionStatus.collect { status ->
+                when (status) {
+                    is SessionStatus.Authenticated -> {
+                        val uid = status.session.user?.id ?: return@collect
+                        hydrateAuthenticatedUser(uid)
+                    }
+                    is SessionStatus.NotAuthenticated -> {
+                        detachRealtime()
+                        _members.value = emptyList()
+                        _sessionState.update {
+                            it.copy(
+                                isSignedIn = false,
+                                hasJoinedFamily = false,
+                                familyId = "",
+                                familyName = ""
+                            )
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+        }
+
+        // Live 1-second countdown ticker for short-lived invite QR
+        repoScope.launch {
+            while (true) {
+                delay(1000L)
+                _activeInvite.update { invite ->
+                    if (invite.expiresAtEpochMs <= 0L) invite
+                    else {
+                        val rem = ((invite.expiresAtEpochMs - System.currentTimeMillis()) / 1000L)
+                            .toInt()
+                            .coerceAtLeast(0)
+                        invite.copy(remainingSeconds = rem)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun hydrateAuthenticatedUser(uid: String) {
+        _sessionState.update {
+            it.copy(
+                isSignedIn = true,
+                currentUserUid = uid
+            )
+        }
+
+        val myMemberships = runCatching {
+            supabase.postgrest.from("family_members")
+                .select {
+                    filter { eq("user_id", uid) }
+                }
+                .decodeList<FamilyMemberRowDto>()
+        }.getOrDefault(emptyList())
+
+        val membership = myMemberships.firstOrNull()
+        if (membership != null) {
+            val famRow = runCatching {
+                supabase.postgrest.from("families")
+                    .select {
+                        filter { eq("id", membership.familyId) }
+                    }
+                    .decodeSingle<FamilyRowDto>()
+            }.getOrNull()
+
+            val role = if (membership.role.equals("admin", ignoreCase = true)) {
+                FamilyRole.ADMIN
+            } else {
+                FamilyRole.MEMBER
+            }
+
+            _sessionState.update {
+                it.copy(
+                    hasJoinedFamily = true,
+                    familyId = membership.familyId,
+                    familyName = famRow?.name ?: "My Family",
+                    currentUserRole = role,
+                    isChildSession = membership.isChild,
+                    isSharingPaused = !membership.sharing,
+                    isHistoryVisible = membership.historyVisible
+                )
+            }
+
+            refreshFamilyRosterAndLocations(membership.familyId)
+            attachRealtime(membership.familyId)
+
+            if (role == FamilyRole.ADMIN && _activeInvite.value.remainingSeconds <= 0) {
+                regenerateInviteCode()
+            }
+        } else {
+            detachRealtime()
+            _members.value = emptyList()
+            _sessionState.update {
+                it.copy(
+                    hasJoinedFamily = false,
+                    familyId = "",
+                    familyName = ""
+                )
+            }
+        }
+    }
+
+    private suspend fun refreshFamilyRosterAndLocations(familyId: String) {
+        val uid = supabase.auth.currentUserOrNull()?.id
+        val memberRows = runCatching {
+            supabase.postgrest.from("family_members")
+                .select {
+                    filter { eq("family_id", familyId) }
+                }
+                .decodeList<FamilyMemberRowDto>()
+        }.getOrElse { return }
+
+        // If current user was removed by Admin, reset cleanly
+        val myRow = if (uid != null) memberRows.find { it.userId == uid } else null
+        if (uid != null && myRow == null) {
+            detachRealtime()
+            _members.value = emptyList()
+            _sessionState.update {
+                it.copy(hasJoinedFamily = false, familyId = "", familyName = "")
+            }
+            return
+        }
+
+        if (myRow != null) {
+            _sessionState.update {
+                it.copy(
+                    currentUserRole = if (myRow.role.equals("admin", true)) FamilyRole.ADMIN else FamilyRole.MEMBER,
+                    isChildSession = myRow.isChild,
+                    isSharingPaused = !myRow.sharing,
+                    isHistoryVisible = myRow.historyVisible
+                )
+            }
+        }
+
+        val liveRows = runCatching {
+            supabase.postgrest.from("live_locations")
+                .select {
+                    filter { eq("family_id", familyId) }
+                }
+                .decodeList<LiveLocationRowDto>()
+        }.getOrDefault(emptyList())
+
+        val liveByUid = liveRows.associateBy { it.userId }
+        val now = System.currentTimeMillis()
+
+        val mapped = memberRows.map { row ->
+            val live = liveByUid[row.userId]
+            val recordedMs = live?.recordedAt?.let {
+                runCatching { Instant.parse(it).toEpochMilli() }.getOrDefault(0L)
+            } ?: 0L
+            val ageMs = if (recordedMs > 0L) (now - recordedMs).coerceAtLeast(0L) else Long.MAX_VALUE
+
+            val status = when {
+                !row.sharing -> MemberStatus.PAUSED
+                live == null || recordedMs <= 0L -> MemberStatus.OFFLINE
+                live.status.equals("location_off", true) -> MemberStatus.LOCATION_OFF
+                live.status.equals("paused", true) -> MemberStatus.PAUSED
+                ageMs > TimeUnit.MINUTES.toMillis(30) -> MemberStatus.OFFLINE
+                ageMs > TimeUnit.MINUTES.toMillis(3) -> MemberStatus.STALE
+                else -> MemberStatus.LIVE
+            }
+
+            val updatedLabel = when {
+                !row.sharing -> "Paused"
+                live == null || recordedMs <= 0L -> "Waiting for GPS"
+                ageMs < 30_000L -> "Just now"
+                ageMs < 60_000L -> "${ageMs / 1000L}s ago"
+                ageMs < 3_600_000L -> "${ageMs / 60_000L}m ago"
+                else -> "${ageMs / 3_600_000L}h ago"
+            }
+
+            val placeText = when {
+                !row.sharing -> "Location sharing paused"
+                live == null || recordedMs <= 0L -> "Joined · Waiting for GPS fix"
+                else -> placeNameResolver.resolvePlaceName(live.lat, live.lng)
+                    ?: "%.4f° N, %.4f° E".format(live.lat, live.lng)
+            }
+
+            FamilyMember(
+                uid = row.userId,
+                name = row.name.ifBlank { "Family Member" },
+                initials = computeInitials(row.name),
+                avatarColorHex = avatarPalette[abs(row.userId.hashCode()) % avatarPalette.size],
+                role = if (row.role.equals("admin", true)) FamilyRole.ADMIN else FamilyRole.MEMBER,
+                isChild = row.isChild,
+                photoUrl = row.photoUrl,
+                sharing = row.sharing,
+                historyVisible = row.historyVisible,
+                lat = live?.lat ?: 6.9147,
+                lng = live?.lng ?: 79.8612,
+                speedKmh = (live?.speed ?: 0.0).toFloat(),
+                bearingDegrees = (live?.bearing ?: 0.0).toFloat(),
+                batteryPercent = live?.battery ?: 100,
+                isCharging = false,
+                lastUpdatedEpochMs = recordedMs,
+                lastUpdatedLabel = updatedLabel,
+                placeLabel = placeText,
+                status = status,
+                isCurrentUser = row.userId == uid
+            )
+        }.sortedWith(compareByDescending<FamilyMember> { it.isCurrentUser }.thenBy { it.name })
+
+        _members.value = mapped
+    }
+
+    private fun attachRealtime(familyId: String) {
+        if (activeFamilyObserved == familyId) return
+        detachRealtime()
+        activeFamilyObserved = familyId
+
+        realtimeJob = repoScope.launch {
+            runCatching {
+                val channel = supabase.realtime.channel("famshare-$familyId")
+                activeChannel = channel
+
+                val memberChanges = channel.postgresChangeFlow<PostgresAction>(schema = "public") {
+                    table = "family_members"
+                }
+                val liveChanges = channel.postgresChangeFlow<PostgresAction>(schema = "public") {
+                    table = "live_locations"
+                }
+
+                channel.subscribe()
+
+                launch {
+                    memberChanges.collect {
+                        refreshFamilyRosterAndLocations(familyId)
+                    }
+                }
+                launch {
+                    liveChanges.collect {
+                        refreshFamilyRosterAndLocations(familyId)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun detachRealtime() {
+        realtimeJob?.cancel()
+        realtimeJob = null
+        val ch = activeChannel
+        activeChannel = null
+        activeFamilyObserved = null
+        if (ch != null) {
+            repoScope.launch {
+                runCatching { ch.unsubscribe() }
+            }
+        }
+    }
+
+    override suspend fun completeOnboarding() {
+        _sessionState.update { it.copy(hasCompletedOnboarding = true) }
+        context.supabasePrefsStore.edit { it[Keys.ONBOARDING_DONE] = true }
+    }
+
+    override suspend fun signInWithGoogle(
+        idToken: String?,
+        rawNonce: String?,
+        displayName: String?,
+        photoUrl: String?
+    ): Result<Unit> {
+        if (idToken.isNullOrBlank()) {
+            return Result.failure(IllegalArgumentException("Missing Google ID token."))
+        }
+        return runCatching {
+            supabase.auth.signInWith(IDToken) {
+                this.idToken = idToken
+                provider = Google
+                if (!rawNonce.isNullOrBlank()) {
+                    this.nonce = rawNonce
+                }
+            }
+            val cleanedName = displayName?.trim()?.takeIf { it.isNotBlank() } ?: "Family Member"
+            cachedDisplayName = cleanedName
+            cachedPhotoUrl = photoUrl
+            cachedIsChild = false
+            context.supabasePrefsStore.edit {
+                it[Keys.DISPLAY_NAME] = cleanedName
+                if (photoUrl != null) it[Keys.PHOTO_URL] = photoUrl
+                it[Keys.IS_CHILD] = false
+            }
+            val uid = supabase.auth.currentUserOrNull()?.id ?: error("Supabase user missing after sign-in.")
+            hydrateAuthenticatedUser(uid)
+        }
+    }
+
+    override suspend fun signInAsAdultAnonymous(adultName: String): Result<Unit> {
+        val cleaned = adultName.trim().ifEmpty { "Parent" }
+        return runCatching {
+            supabase.auth.signInAnonymously()
+            cachedDisplayName = cleaned
+            cachedIsChild = false
+            context.supabasePrefsStore.edit {
+                it[Keys.DISPLAY_NAME] = cleaned
+                it[Keys.IS_CHILD] = false
+            }
+            val uid = supabase.auth.currentUserOrNull()?.id ?: error("Anonymous sign-in returned no user.")
+            hydrateAuthenticatedUser(uid)
+        }
+    }
+
+    override suspend fun signInAsChild(childName: String): Result<Unit> {
+        val cleaned = childName.trim().ifEmpty { "Child" }
+        return runCatching {
+            supabase.auth.signInAnonymously()
+            cachedDisplayName = cleaned
+            cachedIsChild = true
+            context.supabasePrefsStore.edit {
+                it[Keys.DISPLAY_NAME] = cleaned
+                it[Keys.IS_CHILD] = true
+            }
+            val uid = supabase.auth.currentUserOrNull()?.id ?: error("Anonymous sign-in returned no user.")
+            hydrateAuthenticatedUser(uid)
+        }
+    }
+
+    override suspend fun createFamily(familyName: String): Result<Unit> {
+        val cleaned = familyName.trim().ifEmpty { "My Family" }
+        return runCatching {
+            val response = supabase.postgrest.rpc(
+                function = "create_family_group",
+                parameters = buildJsonObject {
+                    put("p_family_name", cleaned)
+                    put("p_admin_name", cachedDisplayName)
+                    if (cachedPhotoUrl != null) put("p_photo_url", cachedPhotoUrl)
+                }
+            ).decodeAs<CreateFamilyRpcResponse>()
+
+            val remSec = ((response.expiresAtMs - System.currentTimeMillis()) / 1000L).toInt().coerceAtLeast(0)
+            _activeInvite.value = InviteCode(
+                code = InviteQrParser.formatDisplayCode(response.inviteCode),
+                familyId = response.familyId,
+                familyName = response.familyName,
+                expiresAtEpochMs = response.expiresAtMs,
+                remainingSeconds = remSec
+            )
+
+            _sessionState.update {
+                it.copy(
+                    hasJoinedFamily = true,
+                    familyId = response.familyId,
+                    familyName = response.familyName,
+                    currentUserRole = FamilyRole.ADMIN,
+                    isChildSession = false
+                )
+            }
+
+            refreshFamilyRosterAndLocations(response.familyId)
+            attachRealtime(response.familyId)
+        }
+    }
+
+    override suspend fun joinFamilyWithCode(inviteCode: String, memberName: String?): Result<Unit> {
+        val codeKey = InviteQrParser.extractCodeKey(inviteCode)
+            ?: return Result.failure(IllegalArgumentException("Invalid QR or invite code format."))
+
+        val effectiveName = memberName?.trim()?.takeIf { it.isNotBlank() } ?: cachedDisplayName
+        val isChild = _sessionState.value.isChildSession || cachedIsChild
+
+        return runCatching {
+            val response = supabase.postgrest.rpc(
+                function = "join_family_with_invite",
+                parameters = buildJsonObject {
+                    put("p_code", codeKey)
+                    put("p_member_name", effectiveName)
+                    if (cachedPhotoUrl != null) put("p_photo_url", cachedPhotoUrl)
+                    put("p_is_child", isChild)
+                }
+            ).decodeAs<JoinFamilyRpcResponse>()
+
+            _sessionState.update {
+                it.copy(
+                    hasJoinedFamily = true,
+                    familyId = response.familyId,
+                    familyName = response.familyName,
+                    currentUserRole = FamilyRole.MEMBER,
+                    isChildSession = isChild
+                )
+            }
+
+            refreshFamilyRosterAndLocations(response.familyId)
+            attachRealtime(response.familyId)
+        }
+    }
+
+    override suspend fun grantPermission(stepId: PermissionStepId) {
+        _permissionSteps.value = deviceStatusMonitor.buildRealPermissionSteps()
+    }
+
+    override suspend fun completePermissionsSetup() {
+        _sessionState.update { it.copy(hasCompletedPermissions = true) }
+        context.supabasePrefsStore.edit { it[Keys.PERMISSIONS_DONE] = true }
+    }
+
+    override suspend fun setSharingPaused(paused: Boolean) {
+        if (_sessionState.value.isChildSession) return
+        val uid = supabase.auth.currentUserOrNull()?.id ?: return
+        val famId = _sessionState.value.familyId.takeIf { it.isNotBlank() } ?: return
+        _sessionState.update { it.copy(isSharingPaused = paused) }
+        runCatching {
+            supabase.postgrest.from("family_members").update(
+                buildJsonObject { put("sharing", !paused) }
+            ) {
+                filter {
+                    eq("family_id", famId)
+                    eq("user_id", uid)
+                }
+            }
+            refreshFamilyRosterAndLocations(famId)
+        }
+    }
+
+    override suspend fun setHistoryVisible(visible: Boolean) {
+        if (_sessionState.value.isChildSession) return
+        val uid = supabase.auth.currentUserOrNull()?.id ?: return
+        val famId = _sessionState.value.familyId.takeIf { it.isNotBlank() } ?: return
+        _sessionState.update { it.copy(isHistoryVisible = visible) }
+        runCatching {
+            supabase.postgrest.from("family_members").update(
+                buildJsonObject { put("history_visible", visible) }
+            ) {
+                filter {
+                    eq("family_id", famId)
+                    eq("user_id", uid)
+                }
+            }
+            refreshFamilyRosterAndLocations(famId)
+        }
+    }
+
+    override suspend fun updateProfilePhoto(photoDataUri: String): Result<Unit> {
+        cachedPhotoUrl = photoDataUri
+        context.supabasePrefsStore.edit { it[Keys.PHOTO_URL] = photoDataUri }
+        _members.update { list ->
+            list.map { if (it.isCurrentUser) it.copy(photoUrl = photoDataUri) else it }
+        }
+        val uid = supabase.auth.currentUserOrNull()?.id ?: return Result.success(Unit)
+        val famId = _sessionState.value.familyId.takeIf { it.isNotBlank() } ?: return Result.success(Unit)
+        return runCatching {
+            supabase.postgrest.from("family_members").update(
+                buildJsonObject { put("photo_url", photoDataUri) }
+            ) {
+                filter {
+                    eq("family_id", famId)
+                    eq("user_id", uid)
+                }
+            }
+            refreshFamilyRosterAndLocations(famId)
+        }
+    }
+
+    override suspend fun setThemeMode(mode: AppThemeMode) {
+        _sessionState.update { it.copy(themeMode = mode) }
+        context.supabasePrefsStore.edit { it[Keys.THEME_MODE] = mode.name }
+    }
+
+    override suspend fun setMapStyleMode(mode: MapStyleMode) {
+        _sessionState.update { it.copy(mapStyleMode = mode) }
+        context.supabasePrefsStore.edit { it[Keys.MAP_STYLE_MODE] = mode.name }
+    }
+
+    override suspend fun cycleMapStyle() {
+        val next = when (_sessionState.value.mapStyleMode) {
+            MapStyleMode.AUTO -> MapStyleMode.LIBERTY
+            MapStyleMode.LIBERTY -> MapStyleMode.POSITRON
+            MapStyleMode.POSITRON -> MapStyleMode.DARK
+            MapStyleMode.DARK -> MapStyleMode.AUTO
+        }
+        setMapStyleMode(next)
+    }
+
+    override suspend fun regenerateInviteCode() {
+        val famId = _sessionState.value.familyId.takeIf { it.isNotBlank() } ?: return
+        if (_sessionState.value.currentUserRole != FamilyRole.ADMIN) return
+        runCatching {
+            val res = supabase.postgrest.rpc(
+                function = "regenerate_invite_code",
+                parameters = buildJsonObject { put("p_family_id", famId) }
+            ).decodeAs<RegenerateInviteRpcResponse>()
+
+            val remSec = ((res.expiresAtMs - System.currentTimeMillis()) / 1000L).toInt().coerceAtLeast(0)
+            _activeInvite.value = InviteCode(
+                code = InviteQrParser.formatDisplayCode(res.code),
+                familyId = res.familyId,
+                familyName = res.familyName,
+                expiresAtEpochMs = res.expiresAtMs,
+                remainingSeconds = remSec
+            )
+        }
+    }
+
+    override suspend fun removeMember(uid: String) {
+        val famId = _sessionState.value.familyId.takeIf { it.isNotBlank() } ?: return
+        if (_sessionState.value.currentUserRole != FamilyRole.ADMIN) return
+        if (uid == supabase.auth.currentUserOrNull()?.id) return
+
+        runCatching {
+            supabase.postgrest.from("family_members").delete {
+                filter {
+                    eq("family_id", famId)
+                    eq("user_id", uid)
+                }
+            }
+            refreshFamilyRosterAndLocations(famId)
+        }
+    }
+
+    override suspend fun restoreDefaultMembers() = Unit
+
+    override suspend fun setPreviewState(state: ScreenPreviewState) {
+        _sessionState.update { it.copy(previewState = state) }
+    }
+
+    override suspend fun setShowFloatingStatePill(visible: Boolean) {
+        _sessionState.update { it.copy(showFloatingStatePill = visible) }
+        context.supabasePrefsStore.edit { it[Keys.SHOW_STATE_PILL] = visible }
+    }
+
+    override suspend fun setCurrentUserRoleForDemo(role: FamilyRole, isChild: Boolean) = Unit
+
+    override suspend fun signOut() {
+        detachRealtime()
+        runCatching { supabase.auth.signOut() }
+        _members.value = emptyList()
+        _sessionState.update {
+            it.copy(
+                isSignedIn = false,
+                hasJoinedFamily = false,
+                familyId = "",
+                familyName = "",
+                isChildSession = false,
+                previewState = ScreenPreviewState.LIVE
+            )
+        }
+    }
+
+    override suspend fun leaveFamily() {
+        val uid = supabase.auth.currentUserOrNull()?.id
+        val famId = _sessionState.value.familyId
+        detachRealtime()
+        if (uid != null && famId.isNotBlank()) {
+            runCatching {
+                supabase.postgrest.from("live_locations").delete {
+                    filter {
+                        eq("family_id", famId)
+                        eq("user_id", uid)
+                    }
+                }
+                supabase.postgrest.from("family_members").delete {
+                    filter {
+                        eq("family_id", famId)
+                        eq("user_id", uid)
+                    }
+                }
+            }
+        }
+        _members.value = emptyList()
+        _sessionState.update {
+            it.copy(
+                hasJoinedFamily = false,
+                familyId = "",
+                familyName = "",
+                previewState = ScreenPreviewState.LIVE
+            )
+        }
+    }
+
+    override suspend fun resetToOnboarding() {
+        signOut()
+        _sessionState.update {
+            it.copy(hasCompletedOnboarding = false, hasCompletedPermissions = false)
+        }
+        context.supabasePrefsStore.edit {
+            it[Keys.ONBOARDING_DONE] = false
+            it[Keys.PERMISSIONS_DONE] = false
+        }
+    }
+
+    override fun getDateStrip(memberUid: String): List<DateStripDay> {
+        val today = LocalDate.now()
+        return (29 downTo 0).map { daysAgo ->
+            val date = today.minusDays(daysAgo.toLong())
+            DateStripDay(
+                isoDate = date.toString(),
+                weekdayShort = date.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.getDefault()),
+                dayNumber = date.dayOfMonth.toString(),
+                monthShort = date.month.getDisplayName(TextStyle.SHORT, Locale.getDefault()),
+                hasRecordedRoute = false,
+                totalDistanceKm = 0f
+            )
+        }
+    }
+
+    override fun getRouteHistory(memberUid: String, isoDate: String): Flow<DayRouteHistory?> {
+        val member = _members.value.find { it.uid == memberUid }
+        if (member != null && !member.historyVisible && !member.isCurrentUser) {
+            return flowOf(null)
+        }
+        val familyId = _sessionState.value.familyId.takeIf { it.isNotBlank() } ?: return flowOf(null)
+        val timeFmt = DateTimeFormatter.ofPattern("hh:mm a", Locale.getDefault())
+            .withZone(ZoneId.systemDefault())
+
+        // Trigger background Supabase fetch into Room cache when online (always refresh Today, or cache-miss past days)
+        repoScope.launch {
+            if (!connectivityMonitor.isOnlineNow()) return@launch
+            val isToday = isoDate == LocalDate.now().toString()
+            val cached = locationDao.observeCachedHistoryForDay(familyId, memberUid, isoDate).first()
+            if (isToday || cached.isEmpty()) {
+                runCatching {
+                    val rows = supabase.postgrest.from("location_history")
+                        .select {
+                            filter {
+                                eq("family_id", familyId)
+                                eq("user_id", memberUid)
+                                eq("date_iso", isoDate)
+                            }
+                        }
+                        .decodeList<LocationHistoryRowDto>()
+
+                    if (rows.isNotEmpty()) {
+                        val entities = rows.map { r ->
+                            val epochMs = runCatching { Instant.parse(r.recordedAt).toEpochMilli() }
+                                .getOrDefault(System.currentTimeMillis())
+                            CachedHistoryPointEntity(
+                                id = r.id.ifBlank { "${r.userId}_${epochMs}" },
+                                familyId = familyId,
+                                uid = memberUid,
+                                dateIso = isoDate,
+                                lat = r.lat,
+                                lng = r.lng,
+                                speedKmh = r.speed.toFloat(),
+                                bearingDegrees = r.bearing.toFloat(),
+                                batteryPercent = r.battery,
+                                timestampEpochMs = epochMs
+                            )
+                        }
+                        locationDao.upsertCachedHistory(entities)
+                    }
+                }
+            }
+        }
+
+        return locationDao.observeCachedHistoryForDay(familyId, memberUid, isoDate).map { cachedRows ->
+            val routePoints = cachedRows.map { entity ->
+                RoutePoint(
+                    id = entity.id,
+                    lat = entity.lat,
+                    lng = entity.lng,
+                    speedKmh = entity.speedKmh,
+                    bearingDegrees = entity.bearingDegrees,
+                    batteryPercent = entity.batteryPercent,
+                    timestampEpochMs = entity.timestampEpochMs,
+                    timeLabel = timeFmt.format(Instant.ofEpochMilli(entity.timestampEpochMs))
+                )
+            }
+            RouteTimelineBuilder.build(memberUid = memberUid, isoDate = isoDate, rawPoints = routePoints)
+        }
+    }
+
+    private fun computeInitials(name: String): String {
+        val parts = name.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        return when {
+            parts.size >= 2 -> "${parts[0].first()}${parts[1].first()}".uppercase()
+            parts.size == 1 -> parts[0].take(2).uppercase()
+            else -> "FM"
+        }
+    }
+}

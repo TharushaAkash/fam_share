@@ -1,0 +1,6 @@
+# Copy these entries into local.properties (never commit real keys!)
+SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
+SUPABASE_ANON_KEY=YOUR_SUPABASE_PUBLISHABLE_KEY
+GOOGLE_WEB_CLIENT_ID=YOUR_GOOGLE_WEB_OAUTH_CLIENT_ID.apps.googleusercontent.com
+GITHUB_REPO=TharushaAkash/fam_share
+DEVELOPER_NAME=Tharusha Akash

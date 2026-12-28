@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer compass/location halo -->
+    <path
+        android:fillColor="#3838BDF8"
+        android:pathData="M54,24A24,24 0 1,1 54,72A24,24 0 1,1 54,24Z" />
+    <!-- Location pin silhouette -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,28C42.95,28 34,36.95 34,48C34,62.2 51.2,78.4 52.6,79.7C53.4,80.4 54.6,80.4 55.4,79.7C56.8,78.4 74,62.2 74,48C74,36.95 65.05,28 54,28ZM54,55.5C49.86,55.5 46.5,52.14 46.5,48C46.5,43.86 49.86,40.5 54,40.5C58.14,40.5 61.5,43.86 61.5,48C61.5,52.14 58.14,55.5 54,55.5Z" />
+    <!-- Live emerald dot -->
+    <path
+        android:fillColor="#22C55E"
+        android:pathData="M54,43.5A4.5,4.5 0 1,1 54,52.5A4.5,4.5 0 1,1 54,43.5Z" />
+</vector>

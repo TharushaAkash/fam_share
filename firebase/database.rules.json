@@ -1,0 +1,75 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+
+    "users": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        ".write": "auth != null && auth.uid === $uid",
+        "familyId": {
+          ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 64"
+        },
+        "isChild": {
+          ".validate": "newData.isBoolean()"
+        }
+      }
+    },
+
+    "families": {
+      "$familyId": {
+        ".read": "auth != null && root.child('families').child($familyId).child('members').child(auth.uid).exists()",
+
+        "name": {
+          ".write": "auth != null && ((!data.exists() && !root.child('families').child($familyId).child('members').exists()) || root.child('families').child($familyId).child('members').child(auth.uid).child('role').val() === 'admin')",
+          ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 60"
+        },
+
+        "createdAt": {
+          ".write": "auth != null && !data.exists() && !root.child('families').child($familyId).child('members').exists()",
+          ".validate": "newData.isNumber()"
+        },
+
+        "members": {
+          "$uid": {
+            ".write": "auth != null && ( (!data.exists() && !root.child('families').child($familyId).child('members').exists() && $uid === auth.uid && newData.child('role').val() === 'admin') || (!data.exists() && $uid === auth.uid && newData.child('role').val() === 'member' && newData.child('inviteCode').isString() && root.child('invites').child(newData.child('inviteCode').val()).child('familyId').val() === $familyId && root.child('invites').child(newData.child('inviteCode').val()).child('expiresAt').val() > now) || (data.exists() && newData.exists() && $uid === auth.uid && newData.child('role').val() === data.child('role').val()) || (data.exists() && !newData.exists() && $uid === auth.uid) || root.child('families').child($familyId).child('members').child(auth.uid).child('role').val() === 'admin' )",
+            ".validate": "!newData.exists() || (newData.hasChildren(['name', 'role', 'sharing', 'historyVisible']) && newData.child('name').isString() && newData.child('name').val().length >= 1 && newData.child('name').val().length <= 60 && (newData.child('role').val() === 'admin' || newData.child('role').val() === 'member') && newData.child('sharing').isBoolean() && newData.child('historyVisible').isBoolean())"
+          }
+        }
+      }
+    },
+
+    "invites": {
+      ".read": false,
+      "$code": {
+        ".read": "auth != null && data.child('expiresAt').val() > now",
+        ".write": "auth != null && newData.hasChildren(['familyId', 'expiresAt']) && root.child('families').child(newData.child('familyId').val()).child('members').child(auth.uid).child('role').val() === 'admin' && newData.child('expiresAt').isNumber() && newData.child('expiresAt').val() <= (now + 900000)",
+        ".validate": "newData.child('familyId').isString() && newData.child('expiresAt').isNumber()"
+      }
+    },
+
+    "live": {
+      "$familyId": {
+        ".read": "auth != null && root.child('families').child($familyId).child('members').child(auth.uid).exists()",
+        "$uid": {
+          ".write": "auth != null && $uid === auth.uid && root.child('families').child($familyId).child('members').child(auth.uid).exists()",
+          ".validate": "!newData.exists() || (newData.hasChildren(['lat', 'lng', 'speed', 'bearing', 'battery', 'time', 'status']) && newData.child('lat').isNumber() && newData.child('lat').val() >= -90 && newData.child('lat').val() <= 90 && newData.child('lng').isNumber() && newData.child('lng').val() >= -180 && newData.child('lng').val() <= 180 && newData.child('speed').isNumber() && newData.child('speed').val() >= 0 && newData.child('bearing').isNumber() && newData.child('battery').isNumber() && newData.child('battery').val() >= 0 && newData.child('battery').val() <= 100 && newData.child('time').isNumber() && newData.child('status').isString())"
+        }
+      }
+    },
+
+    "history": {
+      "$familyId": {
+        "$uid": {
+          ".read": "auth != null && root.child('families').child($familyId).child('members').child(auth.uid).exists() && ($uid === auth.uid || root.child('families').child($familyId).child('members').child($uid).child('historyVisible').val() === true)",
+          ".write": "auth != null && $uid === auth.uid && root.child('families').child($familyId).child('members').child(auth.uid).exists()",
+          "$date": {
+            "$pushId": {
+              ".validate": "!newData.exists() || (newData.hasChildren(['lat', 'lng', 'speed', 'battery', 'time']) && newData.child('lat').isNumber() && newData.child('lng').isNumber() && newData.child('speed').isNumber() && newData.child('battery').isNumber() && newData.child('time').isNumber())"
+            }
+          }
+        }
+      }
+    }
+  }
+}
