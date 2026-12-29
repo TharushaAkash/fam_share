@@ -43,6 +43,34 @@ class RouteTimelineBuilderTest {
     }
 
     @Test
+    fun build_filtersIndoorGpsDriftAtHome() {
+        val t0 = 1_700_000_000_000L
+        // 20 indoor GPS drift points bouncing 25-50m around home (should NOT count as a walk/trip!)
+        val pts = (0 until 20).map { i ->
+            val latOffset = if (i % 2 == 0) 0.00025 else -0.00020
+            val lngOffset = if (i % 3 == 0) 0.00025 else -0.00018
+            RoutePoint(
+                id = "drift_$i",
+                lat = 6.9114 + latOffset,
+                lng = 79.8632 + lngOffset,
+                speedKmh = 2.5f,
+                bearingDegrees = 0f,
+                batteryPercent = 90 - (i / 4),
+                timestampEpochMs = t0 + i * 120_000L,
+                timeLabel = "08:%02d AM".format((i * 2) % 60)
+            )
+        }
+
+        val history = RouteTimelineBuilder.build("u1", "2026-12-28", pts)
+
+        assertEquals(0f, history.totalDistanceKm, 0.01f)
+        assertEquals("0m", history.movingDurationLabel)
+        assertEquals(1, history.segments.size)
+        assertEquals(TimelineSegmentType.STOP, history.segments[0].type)
+        assertEquals(1, history.points.size)
+    }
+
+    @Test
     fun haversineMeters_approximatesKnownDistance() {
         // ~1 degree latitude is ~111.19 km
         val meters = RouteTimelineBuilder.haversineMeters(6.0, 79.8, 7.0, 79.8)

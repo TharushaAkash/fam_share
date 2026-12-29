@@ -37,6 +37,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.time.Instant
@@ -94,6 +95,7 @@ class LocationTrackingService : Service() {
     private var lastNotificationStatus = "Starting live location sharing..."
 
     private var gpsObserverJob: Job? = null
+    private var gpsPollJob: Job? = null
     private var queueObserverJob: Job? = null
 
     private val isoDateFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
@@ -145,30 +147,18 @@ class LocationTrackingService : Service() {
         gpsObserverJob?.cancel()
         gpsObserverJob = serviceScope.launch {
             deviceStatusMonitor.observeSystemLocationEnabled().collect { enabled ->
-                val wasDisabled = lastKnownGpsEnabled == false || lastUploadedStatus == "location_off"
-                lastKnownGpsEnabled = enabled
-                val allowPause = !familyRepository.sessionState.value.isChildSession
-                if (!enabled) {
-                    lastUploadedStatus = "location_off"
-                    lastNotificationStatus = "System GPS is turned off · Waiting"
-                    updateNotification(lastNotificationStatus, allowPause)
-                    recordStatusOnlyPoint("location_off")
-                } else {
-                    lastNotificationStatus = "Sharing live location · Active"
-                    updateNotification(lastNotificationStatus, allowPause)
+                handleGpsEnabledStateChange(enabled)
+            }
+        }
 
-                    if (wasDisabled) {
-                        // Reset stationary jitter guard so the very next fix always uploads
-                        lastSavedLat = null
-                        lastSavedLng = null
-                        lastSavedEpochMs = 0L
-                        stillSinceEpochMs = null
-
-                        // Clear "GPS off" immediately for family members while acquiring fresh satellite lock
-                        recordStatusOnlyPoint("live", onlyIfHasCoordinates = true)
-                        requestLocationUpdates(TrackingMode.WALKING, forceRestart = true)
-                        requestImmediateFreshFix()
-                    }
+        // Active 3-second GPS state check as OEM fallback (some Android 12-15 phones throttle MODE_CHANGED broadcasts)
+        gpsPollJob?.cancel()
+        gpsPollJob = serviceScope.launch {
+            while (true) {
+                delay(3_000L)
+                val enabled = deviceStatusMonitor.isSystemLocationEnabled()
+                if (enabled != lastKnownGpsEnabled) {
+                    handleGpsEnabledStateChange(enabled)
                 }
             }
         }
@@ -181,9 +171,52 @@ class LocationTrackingService : Service() {
             }
         }
 
+        // On start/resume, if GPS is ON but last persisted Room row was "location_off", recover immediately
+        serviceScope.launch {
+            if (deviceStatusMonitor.isSystemLocationEnabled()) {
+                val latest = locationDao.observeLatestLocalPoint().first()
+                if (latest?.status == "location_off" || lastUploadedStatus == "location_off") {
+                    recoverFromGpsOff()
+                }
+            }
+        }
+
         requestLocationUpdates(TrackingMode.WALKING, forceRestart = true)
         requestImmediateFreshFix()
         return START_STICKY
+    }
+
+    private suspend fun handleGpsEnabledStateChange(enabled: Boolean) {
+        val persistedWasOff = locationDao.observeLatestLocalPoint().first()?.status == "location_off"
+        val wasDisabled = lastKnownGpsEnabled == false || lastUploadedStatus == "location_off" || persistedWasOff
+        lastKnownGpsEnabled = enabled
+        val allowPause = !familyRepository.sessionState.value.isChildSession
+
+        if (!enabled) {
+            lastUploadedStatus = "location_off"
+            lastNotificationStatus = "System GPS is turned off · Waiting"
+            updateNotification(lastNotificationStatus, allowPause)
+            recordStatusOnlyPoint("location_off")
+        } else {
+            lastNotificationStatus = "Sharing live location · Active"
+            updateNotification(lastNotificationStatus, allowPause)
+            if (wasDisabled) {
+                recoverFromGpsOff()
+            }
+        }
+    }
+
+    private fun recoverFromGpsOff() {
+        // Reset stationary jitter guard so the very next fix ALWAYS uploads
+        lastSavedLat = null
+        lastSavedLng = null
+        lastSavedEpochMs = 0L
+        stillSinceEpochMs = null
+
+        // Clear "GPS off" immediately in Supabase while acquiring fresh satellite lock
+        recordStatusOnlyPoint("live", onlyIfHasCoordinates = true)
+        requestLocationUpdates(TrackingMode.WALKING, forceRestart = true, zeroDistanceFirst = true)
+        requestImmediateFreshFix()
     }
 
     @SuppressLint("MissingPermission")
@@ -195,13 +228,24 @@ class LocationTrackingService : Service() {
                 .addOnSuccessListener { fresh ->
                     if (fresh != null) {
                         handleNewLocation(fresh, forceUpload = lastUploadedStatus != "live")
+                    } else {
+                        // Indoors fallback: use last fused location so GPS-off status still clears right away
+                        fusedClient.lastLocation.addOnSuccessListener { fallback ->
+                            if (fallback != null && lastUploadedStatus != "live") {
+                                handleNewLocation(fallback, forceUpload = true)
+                            }
+                        }
                     }
                 }
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun requestLocationUpdates(mode: TrackingMode, forceRestart: Boolean = false) {
+    private fun requestLocationUpdates(
+        mode: TrackingMode,
+        forceRestart: Boolean = false,
+        zeroDistanceFirst: Boolean = false
+    ) {
         if (!deviceStatusMonitor.hasAnyLocationPermission()) return
         if (!forceRestart && mode == currentMode) return
 
@@ -212,7 +256,7 @@ class LocationTrackingService : Service() {
                 // Smooth live vehicle tracking: high accuracy every ~4s
                 LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, DRIVING_INTERVAL_MS)
                     .setMinUpdateIntervalMillis(DRIVING_MIN_INTERVAL_MS)
-                    .setMinUpdateDistanceMeters(DRIVING_MIN_DISTANCE_M)
+                    .setMinUpdateDistanceMeters(if (zeroDistanceFirst) 0f else DRIVING_MIN_DISTANCE_M)
                     .setGranularity(Granularity.GRANULARITY_FINE)
                     .setWaitForAccurateLocation(false)
                     .build()
@@ -221,7 +265,7 @@ class LocationTrackingService : Service() {
                 // Walking / slow movement: high accuracy every ~8s
                 LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, WALKING_INTERVAL_MS)
                     .setMinUpdateIntervalMillis(WALKING_MIN_INTERVAL_MS)
-                    .setMinUpdateDistanceMeters(WALKING_MIN_DISTANCE_M)
+                    .setMinUpdateDistanceMeters(if (zeroDistanceFirst) 0f else WALKING_MIN_DISTANCE_M)
                     .setGranularity(Granularity.GRANULARITY_FINE)
                     .setWaitForAccurateLocation(false)
                     .build()
@@ -394,8 +438,17 @@ class LocationTrackingService : Service() {
     private fun recordStatusOnlyPoint(status: String, onlyIfHasCoordinates: Boolean = false) {
         serviceScope.launch {
             val latest = locationDao.observeLatestLocalPoint().first()
-            val lat = latest?.lat ?: 0.0
-            val lng = latest?.lng ?: 0.0
+            val remoteMe = familyRepository.members.value.find { it.isCurrentUser }
+            val lat = when {
+                latest != null && (latest.lat != 0.0 || latest.lng != 0.0) -> latest.lat
+                remoteMe != null && (remoteMe.lat != 0.0 || remoteMe.lng != 0.0) -> remoteMe.lat
+                else -> 0.0
+            }
+            val lng = when {
+                latest != null && (latest.lat != 0.0 || latest.lng != 0.0) -> latest.lng
+                remoteMe != null && (remoteMe.lat != 0.0 || remoteMe.lng != 0.0) -> remoteMe.lng
+                else -> 0.0
+            }
             if (onlyIfHasCoordinates && lat == 0.0 && lng == 0.0) return@launch
 
             val battery = deviceStatusMonitor.getBatterySnapshot()

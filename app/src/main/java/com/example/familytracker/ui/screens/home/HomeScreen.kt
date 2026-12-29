@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.ViewInAr
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -319,6 +320,7 @@ fun HomeScreen(
 
     var sheetDetent by rememberSaveable { mutableStateOf(SheetDetent.HALF) }
     var selectedMemberUid by rememberSaveable { mutableStateOf<String?>(null) }
+    var is3dEnabled by rememberSaveable { mutableStateOf(false) }
 
     var cameraCommand by androidx.compose.runtime.remember {
         mutableStateOf<MapCameraCommand>(
@@ -368,11 +370,12 @@ fun HomeScreen(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
-        // 1. Edge-to-Edge Real MapLibre Map (OpenFreeMap Positron Light / Dark Matter)
+        // 1. Edge-to-Edge Real MapLibre Map (OpenFreeMap Liberty / Positron / Dark + 3D Buildings)
         FamilyMapView(
             members = displayedMembers,
             isDarkMap = isDarkMap,
             mapStyleMode = session.mapStyleMode,
+            is3dEnabled = is3dEnabled,
             cameraCommand = cameraCommand,
             selectedMemberUid = selectedMemberUid,
             onMemberClick = { tapped ->
@@ -478,6 +481,15 @@ fun HomeScreen(
                 onClick = {
                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     focusMyLocation()
+                }
+            )
+            MapFloatingControlButton(
+                icon = Icons.Rounded.ViewInAr,
+                badgeLabel = if (is3dEnabled) "3D" else "2D",
+                contentDescription = if (is3dEnabled) "Switch to 2D map" else "Switch to 3D map view",
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    is3dEnabled = !is3dEnabled
                 }
             )
             MapFloatingControlButton(

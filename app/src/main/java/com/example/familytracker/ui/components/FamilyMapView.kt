@@ -110,6 +110,7 @@ fun FamilyMapView(
     modifier: Modifier = Modifier,
     isDarkMap: Boolean = false,
     mapStyleMode: MapStyleMode = MapStyleMode.AUTO,
+    is3dEnabled: Boolean = false,
     cameraCommand: MapCameraCommand = MapCameraCommand.CenterOn(6.9147, 79.8612, 13.5),
     selectedMemberUid: String? = null,
     onMemberClick: ((FamilyMember) -> Unit)? = null,
@@ -204,17 +205,35 @@ fun FamilyMapView(
         }
     }
 
+    LaunchedEffect(mapLibreMap, is3dEnabled) {
+        val map = mapLibreMap ?: return@LaunchedEffect
+        val current = map.cameraPosition
+        val targetTilt = if (is3dEnabled) 55.0 else 0.0
+        val targetZoom = if (is3dEnabled && current.zoom < 15.8) 16.2 else current.zoom
+        val update = CameraUpdateFactory.newCameraPosition(
+            CameraPosition.Builder(current)
+                .tilt(targetTilt)
+                .zoom(targetZoom)
+                .build()
+        )
+        val animMs = if (reduceMotion) 0 else 450
+        if (animMs == 0) map.moveCamera(update) else map.animateCamera(update, animMs)
+    }
+
     LaunchedEffect(mapLibreMap, cameraCommand) {
         val map = mapLibreMap ?: return@LaunchedEffect
         val animMs = if (reduceMotion) 0 else FamMotion.EmphasizedMs
+        val targetTilt = if (is3dEnabled) 55.0 else 0.0
 
         when (cameraCommand) {
             is MapCameraCommand.CenterOn -> {
                 if (cameraCommand.lat == 0.0 && cameraCommand.lng == 0.0) return@LaunchedEffect
+                val targetZoom = if (is3dEnabled && cameraCommand.zoom < 15.8) 16.2 else cameraCommand.zoom
                 val update = CameraUpdateFactory.newCameraPosition(
                     CameraPosition.Builder()
                         .target(LatLng(cameraCommand.lat, cameraCommand.lng))
-                        .zoom(cameraCommand.zoom)
+                        .zoom(targetZoom)
+                        .tilt(targetTilt)
                         .build()
                 )
                 if (animMs == 0) map.moveCamera(update) else map.animateCamera(update, animMs)

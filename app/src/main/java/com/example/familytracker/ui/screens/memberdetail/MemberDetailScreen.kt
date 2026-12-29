@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.PersonSearch
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.ViewInAr
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Icon
@@ -43,6 +44,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -64,6 +66,9 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
+import com.example.familytracker.data.device.DeviceStatusMonitor
+import com.example.familytracker.data.device.PlaceNameResolver
+import com.example.familytracker.data.local.dao.LocationDao
 import com.example.familytracker.data.repository.FamilyRepository
 import com.example.familytracker.domain.model.AppThemeMode
 import com.example.familytracker.domain.model.FamilyMember
@@ -92,16 +97,62 @@ import com.example.familytracker.ui.theme.FamTheme
 import com.example.familytracker.ui.theme.FamilyTrackerTheme
 import com.example.familytracker.ui.theme.tabular
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 import kotlin.math.roundToInt
 
 @HiltViewModel
 class MemberDetailViewModel @Inject constructor(
-    private val repository: FamilyRepository
+    private val repository: FamilyRepository,
+    private val deviceStatusMonitor: DeviceStatusMonitor,
+    private val placeNameResolver: PlaceNameResolver,
+    private val locationDao: LocationDao
 ) : ViewModel() {
     val session = repository.sessionState
-    val members = repository.members
+
+    val members: StateFlow<List<FamilyMember>> = combine(
+        repository.members,
+        locationDao.observeLatestLocalPoint(),
+        deviceStatusMonitor.observeSystemLocationEnabled(),
+        repository.sessionState
+    ) { list, localPoint, gpsOn, sess ->
+        val battery = deviceStatusMonitor.getBatterySnapshot()
+        list.map { member ->
+            if (!member.isCurrentUser) member
+            else {
+                val effectiveStatus = when {
+                    sess.isSharingPaused -> MemberStatus.PAUSED
+                    !gpsOn -> MemberStatus.LOCATION_OFF
+                    !deviceStatusMonitor.hasAnyLocationPermission() -> MemberStatus.LOCATION_OFF
+                    else -> MemberStatus.LIVE
+                }
+                val livePlace = when {
+                    sess.isSharingPaused -> "Location sharing paused by you"
+                    !gpsOn -> "System GPS is turned off"
+                    localPoint != null && localPoint.status == "live" ->
+                        placeNameResolver.getCachedPlaceName(localPoint.lat, localPoint.lng)
+                            ?: member.placeLabel
+                    else -> member.placeLabel
+                }
+                val hasRealLocalCoord = localPoint != null && (localPoint.lat != 0.0 || localPoint.lng != 0.0)
+                member.copy(
+                    lat = if (hasRealLocalCoord) localPoint.lat else member.lat,
+                    lng = if (hasRealLocalCoord) localPoint.lng else member.lng,
+                    speedKmh = if (effectiveStatus == MemberStatus.LIVE && localPoint != null) localPoint.speedKmh else 0f,
+                    bearingDegrees = localPoint?.bearingDegrees ?: member.bearingDegrees,
+                    batteryPercent = battery.percent,
+                    isCharging = battery.isCharging,
+                    status = effectiveStatus,
+                    placeLabel = livePlace,
+                    lastUpdatedLabel = if (localPoint != null && effectiveStatus == MemberStatus.LIVE) "Just now" else member.lastUpdatedLabel
+                )
+            }
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), repository.members.value)
 
     fun cycleMapStyle() {
         viewModelScope.launch { repository.cycleMapStyle() }
@@ -162,6 +213,14 @@ fun MemberDetailScreen(
 
     var sheetDetent by rememberSaveable { mutableStateOf(SheetDetent.HALF) }
     var recenterToken by rememberSaveable { mutableIntStateOf(0) }
+    var is3dEnabled by rememberSaveable { mutableStateOf(false) }
+
+    // Smoothly follow the selected member as their live location updates
+    LaunchedEffect(member?.lat, member?.lng) {
+        if (member != null && (member.lat != 0.0 || member.lng != 0.0)) {
+            recenterToken++
+        }
+    }
 
     fun launchDirections(target: FamilyMember) {
         val encodedLabel = Uri.encode(target.name)
@@ -177,17 +236,18 @@ fun MemberDetailScreen(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
-        // 1. Full-Screen Edge-to-Edge Real MapLibre Map (drag sheet down to Peek to inspect full map!)
+        // 1. Full-Screen Edge-to-Edge Real MapLibre Map showing ONLY the selected member's live tracking
         FamilyMapView(
             members = if (member != null && session.previewState != ScreenPreviewState.EMPTY) {
-                allMembers
+                listOf(member)
             } else emptyList(),
             isDarkMap = isDarkMap,
             mapStyleMode = session.mapStyleMode,
+            is3dEnabled = is3dEnabled,
             cameraCommand = MapCameraCommand.CenterOn(
                 lat = member?.lat ?: 6.9147,
                 lng = member?.lng ?: 79.8612,
-                zoom = 15.8,
+                zoom = if (is3dEnabled) 16.4 else 16.0,
                 token = recenterToken
             ),
             selectedMemberUid = member?.uid,
@@ -199,7 +259,7 @@ fun MemberDetailScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        // 2. Floating Top Bar Controls (Back, Recenter on Member, Map Style)
+        // 2. Floating Top Bar Controls (Back, 3D View, Map Style, Recenter on Member)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -219,6 +279,13 @@ fun MemberDetailScreen(
                 )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FloatingCircleButton(
+                        icon = Icons.Rounded.ViewInAr,
+                        contentDescription = if (is3dEnabled) "Switch to 2D map" else "Switch to 3D map view",
+                        isActive = is3dEnabled,
+                        onClick = { is3dEnabled = !is3dEnabled }
+                    )
+
                     FloatingCircleButton(
                         icon = when (session.mapStyleMode) {
                             MapStyleMode.AUTO -> Icons.Rounded.Layers
@@ -569,7 +636,8 @@ private fun DetailStatTile(
 private fun FloatingCircleButton(
     icon: ImageVector,
     contentDescription: String,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    isActive: Boolean = false
 ) {
     val ext = FamTheme.colors
     Box(
@@ -577,15 +645,15 @@ private fun FloatingCircleButton(
             .size(48.dp)
             .shadow(8.dp, CircleShape, ambientColor = ext.softShadow, spotColor = ext.softShadow)
             .clip(CircleShape)
-            .background(ext.glassSurface)
-            .border(1.dp, ext.glassBorder, CircleShape)
+            .background(if (isActive) MaterialTheme.colorScheme.primary else ext.glassSurface)
+            .border(1.dp, if (isActive) MaterialTheme.colorScheme.primary else ext.glassBorder, CircleShape)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
         Icon(
             imageVector = icon,
             contentDescription = contentDescription,
-            tint = MaterialTheme.colorScheme.onSurface,
+            tint = if (isActive) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.size(22.dp)
         )
     }

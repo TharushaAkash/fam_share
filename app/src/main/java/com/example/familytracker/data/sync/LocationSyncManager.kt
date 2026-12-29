@@ -1,6 +1,7 @@
 package com.example.familytracker.data.sync
 
 import com.example.familytracker.data.device.ConnectivityMonitor
+import com.example.familytracker.data.device.DeviceStatusMonitor
 import com.example.familytracker.data.local.dao.LocationDao
 import com.example.familytracker.data.local.entity.CachedHistoryPointEntity
 import com.example.familytracker.data.remote.SupabaseClientHolder
@@ -31,7 +32,8 @@ class LocationSyncManager @Inject constructor(
     private val locationDao: LocationDao,
     private val supabaseHolder: SupabaseClientHolder,
     private val familyRepository: FamilyRepository,
-    private val connectivityMonitor: ConnectivityMonitor
+    private val connectivityMonitor: ConnectivityMonitor,
+    private val deviceStatusMonitor: DeviceStatusMonitor
 ) {
     private val syncMutex = Mutex()
 
@@ -75,6 +77,17 @@ class LocationSyncManager @Inject constructor(
                 val latest = batch.last()
                 val latestIso = Instant.ofEpochMilli(latest.timestampEpochMs).toString()
 
+                // Never upload stale "location_off" if device GPS is actually ON right now
+                val effectiveStatus = if (
+                    latest.status == "location_off" &&
+                    deviceStatusMonitor.isSystemLocationEnabled() &&
+                    !session.isSharingPaused
+                ) {
+                    "live"
+                } else {
+                    latest.status
+                }
+
                 // 1. Upsert latest live location row
                 val liveRow = LiveLocationRowDto(
                     familyId = familyId,
@@ -85,28 +98,37 @@ class LocationSyncManager @Inject constructor(
                     bearing = latest.bearingDegrees.toDouble(),
                     battery = latest.batteryPercent.coerceIn(0, 100),
                     recordedAt = latestIso,
-                    status = latest.status
+                    status = effectiveStatus
                 )
                 supabase.postgrest.from("live_locations").upsert(liveRow) {
                     onConflict = "family_id,user_id"
                 }
 
-                // 2. Batch-insert valid GPS fixes into 30-day location_history (decimated to ~12s / 35m
-                // so 4s live driving updates stay buttery smooth without bloating free-tier storage)
+                // 2. Batch-insert real outdoor movement fixes into 30-day location_history
+                // Reject noisy indoor GPS drift (accuracy > 35m or sub-120m stationary jitter at home)
                 val validHistoryPoints = batch.filter { pt ->
                     if (pt.status != "live" || (pt.lat == 0.0 && pt.lng == 0.0)) return@filter false
-                    val elapsedMs = pt.timestampEpochMs - lastHistoryUploadEpochMs
-                    val movedM = if (lastHistoryLat != null && lastHistoryLng != null) {
-                        com.example.familytracker.domain.RouteTimelineBuilder.haversineMeters(
-                            lastHistoryLat!!,
-                            lastHistoryLng!!,
-                            pt.lat,
-                            pt.lng
-                        )
-                    } else {
-                        Double.MAX_VALUE
+                    if (pt.accuracyMeters > 35f) return@filter false
+
+                    val isFirstAnchor = lastHistoryLat == null || lastHistoryLng == null
+                    if (isFirstAnchor) {
+                        lastHistoryUploadEpochMs = pt.timestampEpochMs
+                        lastHistoryLat = pt.lat
+                        lastHistoryLng = pt.lng
+                        return@filter true
                     }
-                    val keep = elapsedMs >= 12_000L || movedM >= 35.0
+
+                    val elapsedMs = pt.timestampEpochMs - lastHistoryUploadEpochMs
+                    val movedM = com.example.familytracker.domain.RouteTimelineBuilder.haversineMeters(
+                        lastHistoryLat!!,
+                        lastHistoryLng!!,
+                        pt.lat,
+                        pt.lng
+                    )
+                    // Record history only when genuinely outside home/stay radius (>=120m)
+                    // OR moving outdoors at real speed (>=5 km/h) with >=40m / >=12s spacing
+                    val keep = movedM >= 120.0 ||
+                        (pt.speedKmh >= 5f && (elapsedMs >= 12_000L || movedM >= 40.0))
                     if (keep) {
                         lastHistoryUploadEpochMs = pt.timestampEpochMs
                         lastHistoryLat = pt.lat
