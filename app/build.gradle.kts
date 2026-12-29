@@ -26,8 +26,8 @@ android {
         applicationId = "com.example.familytracker"
         minSdk = 26
         targetSdk = 36
-        versionCode = 10
-        versionName = "1.0.3"
+        versionCode = 11
+        versionName = "1.0.4"
 
         buildConfigField("String", "SUPABASE_URL", "\"$supabaseUrl\"")
         buildConfigField("String", "SUPABASE_ANON_KEY", "\"$supabaseAnonKey\"")
@@ -117,12 +117,11 @@ dependencies {
     implementation(libs.androidx.credentials.play.services)
     implementation(libs.googleid)
 
-    // CameraX + ML Kit QR Scanning + ZXing QR Generation
+    // CameraX + ZXing QR Scanning & Generation
     implementation(libs.androidx.camera.core)
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.lifecycle)
     implementation(libs.androidx.camera.view)
-    implementation(libs.mlkit.barcode.scanning)
     implementation(libs.zxing.core)
 
     // Room + FusedLocationProviderClient (Phase 3)

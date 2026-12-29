@@ -25,6 +25,9 @@
 -keep class org.maplibre.android.** { *; }
 -dontwarn org.maplibre.android.**
 
-# ZXing & ML Kit
+# CameraX (prevent R8 from stripping reflective Camera2Config$DefaultProvider)
+-keep class androidx.camera.** { *; }
+-dontwarn androidx.camera.**
+
+# ZXing
 -dontwarn com.google.zxing.**
--dontwarn com.google.mlkit.**

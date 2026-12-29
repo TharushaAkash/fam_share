@@ -4,10 +4,9 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.annotation.OptIn
 import androidx.camera.core.CameraSelector
-import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
@@ -30,6 +29,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.VideocamOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -56,10 +56,12 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.familytracker.ui.theme.BrandAccentBright
 import com.example.familytracker.ui.theme.rememberReducedMotion
-import com.google.mlkit.vision.barcode.BarcodeScannerOptions
-import com.google.mlkit.vision.barcode.BarcodeScanning
-import com.google.mlkit.vision.barcode.common.Barcode
-import com.google.mlkit.vision.common.InputImage
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
+import com.google.zxing.MultiFormatReader
+import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -82,6 +84,8 @@ fun QrCameraScanner(
             ) == PackageManager.PERMISSION_GRANTED
         )
     }
+
+    var cameraError by remember { mutableStateOf<String?>(null) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -136,10 +140,36 @@ fun QrCameraScanner(
                     onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }
                 )
             }
+        } else if (cameraError != null) {
+            Column(
+                modifier = Modifier.padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.VideocamOff,
+                    contentDescription = null,
+                    tint = BrandAccentBright,
+                    modifier = Modifier.size(34.dp)
+                )
+                Text(
+                    text = cameraError ?: "Camera unavailable",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = "You can still enter the 6-character invite code below.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White.copy(alpha = 0.72f),
+                    textAlign = TextAlign.Center
+                )
+            }
         } else {
             if (!isPreview) {
-                CameraXBarcodeView(
+                CameraXZxingView(
                     isPaused = isProcessing,
+                    onCameraError = { err -> cameraError = err },
                     onQrDetected = { raw ->
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                         onQrCodeDetected(raw)
@@ -164,7 +194,7 @@ fun QrCameraScanner(
                 drawLine(bracketColor, Offset(right, top), Offset(right, top + arm), stroke, StrokeCap.Round)
                 drawLine(bracketColor, Offset(left, bottom), Offset(left + arm, bottom), stroke, StrokeCap.Round)
                 drawLine(bracketColor, Offset(left, bottom), Offset(left, bottom - arm), stroke, StrokeCap.Round)
-                drawLine(bracketColor, Offset(right, bottom), Offset(right - arm, bottom), stroke, StrokeCap.Round)
+                drawLine(bracketColor, Offset(right, bottom), Offset(right, bottom - arm), stroke, StrokeCap.Round)
                 drawLine(bracketColor, Offset(right, bottom), Offset(right, bottom - arm), stroke, StrokeCap.Round)
 
                 val scanY = top + frameSize * scanLineRatio
@@ -195,22 +225,25 @@ fun QrCameraScanner(
     }
 }
 
-@OptIn(ExperimentalGetImage::class)
 @Composable
-private fun CameraXBarcodeView(
+private fun CameraXZxingView(
     isPaused: Boolean,
+    onCameraError: (String) -> Unit,
     onQrDetected: (String) -> Unit
 ) {
-    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
     val scanLock = remember { AtomicBoolean(false) }
 
-    val barcodeScanner = remember {
-        val options = BarcodeScannerOptions.Builder()
-            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
-            .build()
-        BarcodeScanning.getClient(options)
+    val qrReader = remember {
+        MultiFormatReader().apply {
+            setHints(
+                mapOf(
+                    DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+                    DecodeHintType.TRY_HARDER to true
+                )
+            )
+        }
     }
 
     if (!isPaused) {
@@ -219,8 +252,7 @@ private fun CameraXBarcodeView(
 
     DisposableEffect(Unit) {
         onDispose {
-            runCatching { barcodeScanner.close() }
-            cameraExecutor.shutdown()
+            runCatching { cameraExecutor.shutdown() }
         }
     }
 
@@ -228,63 +260,109 @@ private fun CameraXBarcodeView(
         modifier = Modifier.fillMaxSize(),
         factory = { ctx ->
             val previewView = PreviewView(ctx).apply {
+                // COMPATIBLE (TextureView) avoids Android 12 SurfaceView crashes inside clipped Compose layouts
+                implementationMode = PreviewView.ImplementationMode.COMPATIBLE
                 scaleType = PreviewView.ScaleType.FILL_CENTER
             }
 
-            val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
-            cameraProviderFuture.addListener(
-                {
-                    val cameraProvider = runCatching { cameraProviderFuture.get() }.getOrNull()
-                        ?: return@addListener
-
-                    val preview = Preview.Builder().build().also {
-                        it.surfaceProvider = previewView.surfaceProvider
-                    }
-
-                    val imageAnalysis = ImageAnalysis.Builder()
-                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                        .build()
-
-                    imageAnalysis.setAnalyzer(cameraExecutor) { imageProxy ->
-                        val mediaImage = imageProxy.image
-                        if (mediaImage == null || isPaused || scanLock.get()) {
-                            imageProxy.close()
-                            return@setAnalyzer
+            runCatching {
+                val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
+                cameraProviderFuture.addListener(
+                    {
+                        val cameraProvider = runCatching { cameraProviderFuture.get() }.getOrElse {
+                            onCameraError("Could not start camera preview.")
+                            return@addListener
                         }
 
-                        val inputImage = InputImage.fromMediaImage(
-                            mediaImage,
-                            imageProxy.imageInfo.rotationDegrees
-                        )
+                        val preview = Preview.Builder().build().also {
+                            it.surfaceProvider = previewView.surfaceProvider
+                        }
 
-                        barcodeScanner.process(inputImage)
-                            .addOnSuccessListener { barcodes ->
-                                val rawValue = barcodes.firstOrNull()?.rawValue
-                                if (!rawValue.isNullOrBlank() && scanLock.compareAndSet(false, true)) {
-                                    ContextCompat.getMainExecutor(ctx).execute {
-                                        onQrDetected(rawValue)
+                        val imageAnalysis = ImageAnalysis.Builder()
+                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                            .build()
+
+                        imageAnalysis.setAnalyzer(cameraExecutor) { imageProxy ->
+                            try {
+                                if (!isPaused && !scanLock.get()) {
+                                    val decoded = decodeQrFromImageProxy(imageProxy, qrReader)
+                                    if (!decoded.isNullOrBlank() && scanLock.compareAndSet(false, true)) {
+                                        ContextCompat.getMainExecutor(ctx).execute {
+                                            onQrDetected(decoded)
+                                        }
                                     }
                                 }
-                            }
-                            .addOnCompleteListener {
+                            } catch (_: Throwable) {
+                                // Ignore single-frame decode errors safely
+                            } finally {
                                 imageProxy.close()
                             }
-                    }
+                        }
 
-                    runCatching {
-                        cameraProvider.unbindAll()
-                        cameraProvider.bindToLifecycle(
-                            lifecycleOwner,
-                            CameraSelector.DEFAULT_BACK_CAMERA,
-                            preview,
-                            imageAnalysis
-                        )
-                    }
-                },
-                ContextCompat.getMainExecutor(ctx)
-            )
+                        runCatching {
+                            cameraProvider.unbindAll()
+                            cameraProvider.bindToLifecycle(
+                                lifecycleOwner,
+                                CameraSelector.DEFAULT_BACK_CAMERA,
+                                preview,
+                                imageAnalysis
+                            )
+                        }.onFailure {
+                            onCameraError("Back camera could not be opened on this device.")
+                        }
+                    },
+                    ContextCompat.getMainExecutor(ctx)
+                )
+            }.onFailure {
+                onCameraError("Camera initialization failed.")
+            }
 
             previewView
         }
     )
+}
+
+private fun decodeQrFromImageProxy(
+    imageProxy: ImageProxy,
+    reader: MultiFormatReader
+): String? {
+    val plane = imageProxy.planes.firstOrNull() ?: return null
+    val buffer = plane.buffer
+    val data = ByteArray(buffer.remaining())
+    buffer.get(data)
+
+    val width = imageProxy.width
+    val height = imageProxy.height
+    val rowStride = plane.rowStride
+
+    // Copy Y-plane rows cleanly if rowStride != width (common on Android 12 32-bit devices)
+    val yBytes = if (rowStride == width) {
+        data
+    } else {
+        val compact = ByteArray(width * height)
+        for (row in 0 until height) {
+            val srcOffset = row * rowStride
+            if (srcOffset + width <= data.size) {
+                System.arraycopy(data, srcOffset, compact, row * width, width)
+            }
+        }
+        compact
+    }
+
+    val source = PlanarYUVLuminanceSource(
+        yBytes,
+        width,
+        height,
+        0,
+        0,
+        width,
+        height,
+        false
+    )
+    val bitmap = BinaryBitmap(HybridBinarizer(source))
+    return runCatching {
+        reader.decodeWithState(bitmap).text
+    }.also {
+        reader.reset()
+    }.getOrNull()
 }
