@@ -1,5 +1,7 @@
 package com.example.familytracker.data.remote.dto
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -21,17 +23,18 @@ data class FamilyMemberRowDto(
     @SerialName("history_visible") val historyVisible: Boolean = true
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class LiveLocationRowDto(
     @SerialName("family_id") val familyId: String,
     @SerialName("user_id") val userId: String,
-    val lat: Double = 0.0,
-    val lng: Double = 0.0,
-    val speed: Double = 0.0,
-    val bearing: Double = 0.0,
-    val battery: Int = 100,
-    @SerialName("recorded_at") val recordedAt: String = "",
-    val status: String = "live"
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val lat: Double = 0.0,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val lng: Double = 0.0,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val speed: Double = 0.0,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val bearing: Double = 0.0,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val battery: Int = 100,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) @SerialName("recorded_at") val recordedAt: String = "",
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val status: String = "live"
 )
 
 @Serializable
