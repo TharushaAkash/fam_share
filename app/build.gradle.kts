@@ -26,8 +26,8 @@ android {
         applicationId = "com.example.familytracker"
         minSdk = 26
         targetSdk = 36
-        versionCode = 11
-        versionName = "1.0.4"
+        versionCode = 12
+        versionName = "1.0.5"
 
         buildConfigField("String", "SUPABASE_URL", "\"$supabaseUrl\"")
         buildConfigField("String", "SUPABASE_ANON_KEY", "\"$supabaseAnonKey\"")

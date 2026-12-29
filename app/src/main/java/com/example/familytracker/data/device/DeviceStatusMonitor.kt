@@ -106,12 +106,16 @@ class DeviceStatusMonitor @Inject constructor(
                 trySend(isSystemLocationEnabled())
             }
         }
-        val filter = IntentFilter(LocationManager.PROVIDERS_CHANGED_ACTION)
+        val filter = IntentFilter(LocationManager.PROVIDERS_CHANGED_ACTION).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                addAction(LocationManager.MODE_CHANGED_ACTION)
+            }
+        }
         ContextCompat.registerReceiver(
             context,
             receiver,
             filter,
-            ContextCompat.RECEIVER_NOT_EXPORTED
+            ContextCompat.RECEIVER_EXPORTED
         )
 
         awaitClose {

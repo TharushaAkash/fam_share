@@ -41,6 +41,10 @@ class LocationSyncManager @Inject constructor(
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
 
+    private var lastHistoryUploadEpochMs: Long = 0L
+    private var lastHistoryLat: Double? = null
+    private var lastHistoryLng: Double? = null
+
     /**
      * Drains all unuploaded Room location fixes to Supabase:
      * 1. Upserts the newest fix into `live_locations` (for immediate live map updates).
@@ -87,9 +91,28 @@ class LocationSyncManager @Inject constructor(
                     onConflict = "family_id,user_id"
                 }
 
-                // 2. Batch-insert valid GPS fixes into 30-day location_history
+                // 2. Batch-insert valid GPS fixes into 30-day location_history (decimated to ~12s / 35m
+                // so 4s live driving updates stay buttery smooth without bloating free-tier storage)
                 val validHistoryPoints = batch.filter { pt ->
-                    pt.status == "live" && (pt.lat != 0.0 || pt.lng != 0.0)
+                    if (pt.status != "live" || (pt.lat == 0.0 && pt.lng == 0.0)) return@filter false
+                    val elapsedMs = pt.timestampEpochMs - lastHistoryUploadEpochMs
+                    val movedM = if (lastHistoryLat != null && lastHistoryLng != null) {
+                        com.example.familytracker.domain.RouteTimelineBuilder.haversineMeters(
+                            lastHistoryLat!!,
+                            lastHistoryLng!!,
+                            pt.lat,
+                            pt.lng
+                        )
+                    } else {
+                        Double.MAX_VALUE
+                    }
+                    val keep = elapsedMs >= 12_000L || movedM >= 35.0
+                    if (keep) {
+                        lastHistoryUploadEpochMs = pt.timestampEpochMs
+                        lastHistoryLat = pt.lat
+                        lastHistoryLng = pt.lng
+                    }
+                    keep
                 }
 
                 if (validHistoryPoints.isNotEmpty()) {

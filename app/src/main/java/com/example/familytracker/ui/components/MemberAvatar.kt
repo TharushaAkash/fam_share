@@ -28,8 +28,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -104,9 +108,18 @@ fun MemberAvatar(
         0f
     }
 
+    // Unwrap bearing across 359° <-> 0° so the direction arrow takes the shortest smooth turn
+    var continuousBearing by remember { mutableFloatStateOf(bearingDegrees) }
+    LaunchedEffect(bearingDegrees) {
+        val currentMod = ((continuousBearing % 360f) + 360f) % 360f
+        var delta = bearingDegrees - currentMod
+        if (delta > 180f) delta -= 360f
+        if (delta < -180f) delta += 360f
+        continuousBearing += delta
+    }
     val animatedBearing by animateFloatAsState(
-        targetValue = bearingDegrees,
-        animationSpec = FamMotion.glideSpec(reduceMotion, FamMotion.StandardMs),
+        targetValue = continuousBearing,
+        animationSpec = FamMotion.glideSpec(reduceMotion, FamMotion.EmphasizedMs),
         label = "avatarBearing"
     )
 

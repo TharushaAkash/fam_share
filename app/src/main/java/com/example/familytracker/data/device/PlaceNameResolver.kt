@@ -24,6 +24,12 @@ class PlaceNameResolver @Inject constructor(
 ) {
     private val cache = ConcurrentHashMap<String, String>()
 
+    fun getCachedPlaceName(lat: Double, lng: Double): String? {
+        if (lat == 0.0 && lng == 0.0) return null
+        val key = "${(lat * 1000).roundToInt()}_${(lng * 1000).roundToInt()}"
+        return cache[key]
+    }
+
     suspend fun resolvePlaceName(lat: Double, lng: Double): String? {
         if (lat == 0.0 && lng == 0.0) return null
         val key = "${(lat * 1000).roundToInt()}_${(lng * 1000).roundToInt()}"

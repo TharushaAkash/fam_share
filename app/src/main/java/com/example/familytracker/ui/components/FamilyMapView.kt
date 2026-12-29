@@ -1,6 +1,8 @@
 package com.example.familytracker.ui.components
 
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -30,6 +32,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,11 +47,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -340,21 +345,42 @@ fun FamilyMapView(
                 }
             }
 
-            // 4. Gliding Family Member Avatar Markers with Pin Anchor
+            // 4. Gliding Family Member Avatar Markers with Full-Double Precision & Pixel-Accurate Pin Tip
             members.forEach { member ->
                 if (member.lat == 0.0 && member.lng == 0.0) return@forEach
                 key(member.uid) {
-                    val animLat by animateFloatAsState(
-                        targetValue = member.lat.toFloat(),
-                        animationSpec = FamMotion.glideSpec(reduceMotion, durationMs = 350),
-                        label = "mlMarkerLat_${member.uid}"
-                    )
-                    val animLng by animateFloatAsState(
-                        targetValue = member.lng.toFloat(),
-                        animationSpec = FamMotion.glideSpec(reduceMotion, durationMs = 350),
-                        label = "mlMarkerLng_${member.uid}"
-                    )
-                    val pos = project(animLat.toDouble(), animLng.toDouble())
+                    var startLat by remember { mutableDoubleStateOf(member.lat) }
+                    var startLng by remember { mutableDoubleStateOf(member.lng) }
+                    var endLat by remember { mutableDoubleStateOf(member.lat) }
+                    var endLng by remember { mutableDoubleStateOf(member.lng) }
+                    val glideProgress = remember { Animatable(1f) }
+
+                    LaunchedEffect(member.lat, member.lng) {
+                        val currentLat = startLat + (endLat - startLat) * glideProgress.value.toDouble()
+                        val currentLng = startLng + (endLng - startLng) * glideProgress.value.toDouble()
+                        startLat = currentLat
+                        startLng = currentLng
+                        endLat = member.lat
+                        endLng = member.lng
+
+                        if (reduceMotion) {
+                            glideProgress.snapTo(1f)
+                        } else {
+                            val durationMs = if (member.speedKmh >= 10f) 2600 else if (member.isMoving) 1600 else 650
+                            glideProgress.snapTo(0f)
+                            glideProgress.animateTo(
+                                targetValue = 1f,
+                                animationSpec = tween(
+                                    durationMillis = durationMs,
+                                    easing = LinearOutSlowInEasing
+                                )
+                            )
+                        }
+                    }
+
+                    val displayLat = startLat + (endLat - startLat) * glideProgress.value.toDouble()
+                    val displayLng = startLng + (endLng - startLng) * glideProgress.value.toDouble()
+                    val pos = project(displayLat, displayLng)
                     if (pos != null) {
                         MapLibreMemberMarker(
                             member = member,
@@ -413,19 +439,22 @@ private fun MapLibreMemberMarker(
     onClick: () -> Unit
 ) {
     val density = LocalDensity.current
-    val markerWidthPx = with(density) { 128.dp.toPx() }
-    val markerHeightPx = with(density) { 96.dp.toPx() }
+    val fallbackWidthPx = with(density) { 128.dp.roundToPx() }
+    val fallbackHeightPx = with(density) { 92.dp.roundToPx() }
+    var measuredSize by remember { mutableStateOf(IntSize(fallbackWidthPx, fallbackHeightPx)) }
     val pointerColor = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface
 
     Column(
         modifier = Modifier
+            .onSizeChanged { if (it.width > 0 && it.height > 0) measuredSize = it }
             .offset {
+                // Anchor exact bottom-center tip of the pin triangle to the GPS street coordinate
                 IntOffset(
-                    x = (screenOffset.x - markerWidthPx / 2f).roundToInt(),
-                    y = (screenOffset.y - markerHeightPx * 0.72f).roundToInt()
+                    x = (screenOffset.x - measuredSize.width / 2f).roundToInt(),
+                    y = (screenOffset.y - measuredSize.height.toFloat()).roundToInt()
                 )
             }
-            .defaultMinSize(minWidth = 128.dp, minHeight = 84.dp)
+            .defaultMinSize(minWidth = 96.dp)
             .clickable(onClick = onClick),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {

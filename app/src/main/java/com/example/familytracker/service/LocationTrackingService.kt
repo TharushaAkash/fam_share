@@ -25,6 +25,7 @@ import com.example.familytracker.data.sync.LocationSyncManager
 import com.example.familytracker.data.sync.SyncOutcome
 import com.example.familytracker.data.sync.SyncScheduler
 import com.google.android.gms.location.FusedLocationProviderClient
+import com.google.android.gms.location.Granularity
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
@@ -33,6 +34,7 @@ import com.google.android.gms.location.Priority
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
@@ -41,7 +43,10 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import javax.inject.Inject
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 @AndroidEntryPoint
 class LocationTrackingService : Service() {
@@ -67,17 +72,29 @@ class LocationTrackingService : Service() {
     @Inject
     lateinit var connectivityMonitor: ConnectivityMonitor
 
+    private enum class TrackingMode {
+        DRIVING,
+        WALKING,
+        STILL,
+        LOW_BATT_MOVING,
+        LOW_BATT_STILL
+    }
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var fusedClient: FusedLocationProviderClient
 
-    private var currentCadenceFast = true
-    private var currentLowBatteryMode = false
+    private var currentMode: TrackingMode = TrackingMode.WALKING
     private var stillSinceEpochMs: Long? = null
     private var lastSavedLat: Double? = null
     private var lastSavedLng: Double? = null
     private var lastSavedEpochMs: Long = 0L
+    private var lastUploadedStatus: String = "live"
+    private var lastKnownGpsEnabled: Boolean? = null
     private var lastQueuedCount = 0
     private var lastNotificationStatus = "Starting live location sharing..."
+
+    private var gpsObserverJob: Job? = null
+    private var queueObserverJob: Job? = null
 
     private val isoDateFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
         .withZone(ZoneId.systemDefault())
@@ -124,66 +141,110 @@ class LocationTrackingService : Service() {
         startForegroundNotification(lastNotificationStatus, allowPauseAction = !session.isChildSession)
         serviceController.markRunning(true)
 
-        // Observe system GPS toggle (never force GPS on — transparently reflect status)
-        serviceScope.launch {
+        // Observe system GPS toggle (never force GPS on — transparently reflect status & recover immediately)
+        gpsObserverJob?.cancel()
+        gpsObserverJob = serviceScope.launch {
             deviceStatusMonitor.observeSystemLocationEnabled().collect { enabled ->
+                val wasDisabled = lastKnownGpsEnabled == false || lastUploadedStatus == "location_off"
+                lastKnownGpsEnabled = enabled
                 val allowPause = !familyRepository.sessionState.value.isChildSession
                 if (!enabled) {
+                    lastUploadedStatus = "location_off"
                     lastNotificationStatus = "System GPS is turned off · Waiting"
                     updateNotification(lastNotificationStatus, allowPause)
                     recordStatusOnlyPoint("location_off")
                 } else {
                     lastNotificationStatus = "Sharing live location · Active"
                     updateNotification(lastNotificationStatus, allowPause)
+
+                    if (wasDisabled) {
+                        // Reset stationary jitter guard so the very next fix always uploads
+                        lastSavedLat = null
+                        lastSavedLng = null
+                        lastSavedEpochMs = 0L
+                        stillSinceEpochMs = null
+
+                        // Clear "GPS off" immediately for family members while acquiring fresh satellite lock
+                        recordStatusOnlyPoint("live", onlyIfHasCoordinates = true)
+                        requestLocationUpdates(TrackingMode.WALKING, forceRestart = true)
+                        requestImmediateFreshFix()
+                    }
                 }
             }
         }
 
         // Observe Room pending queue count for notification visibility
-        serviceScope.launch {
+        queueObserverJob?.cancel()
+        queueObserverJob = serviceScope.launch {
             locationDao.observePendingUploadCount().collect { count ->
                 lastQueuedCount = count
             }
         }
 
-        requestLocationUpdates(fastMode = true)
+        requestLocationUpdates(TrackingMode.WALKING, forceRestart = true)
+        requestImmediateFreshFix()
         return START_STICKY
     }
 
     @SuppressLint("MissingPermission")
-    private fun requestLocationUpdates(fastMode: Boolean, lowBatteryMode: Boolean = currentLowBatteryMode) {
+    private fun requestImmediateFreshFix() {
         if (!deviceStatusMonitor.hasAnyLocationPermission()) return
+        if (!deviceStatusMonitor.isSystemLocationEnabled()) return
+        runCatching {
+            fusedClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
+                .addOnSuccessListener { fresh ->
+                    if (fresh != null) {
+                        handleNewLocation(fresh, forceUpload = lastUploadedStatus != "live")
+                    }
+                }
+        }
+    }
 
-        currentCadenceFast = fastMode
-        currentLowBatteryMode = lowBatteryMode
+    @SuppressLint("MissingPermission")
+    private fun requestLocationUpdates(mode: TrackingMode, forceRestart: Boolean = false) {
+        if (!deviceStatusMonitor.hasAnyLocationPermission()) return
+        if (!forceRestart && mode == currentMode) return
 
-        val request = when {
-            lowBatteryMode && fastMode -> {
-                // Low-battery (<15%) moving saver: balanced accuracy every 60s
-                LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, LOW_BATT_MOVING_MS)
-                    .setMinUpdateIntervalMillis(30_000L)
-                    .setMinUpdateDistanceMeters(25f)
+        currentMode = mode
+
+        val request = when (mode) {
+            TrackingMode.DRIVING -> {
+                // Smooth live vehicle tracking: high accuracy every ~4s
+                LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, DRIVING_INTERVAL_MS)
+                    .setMinUpdateIntervalMillis(DRIVING_MIN_INTERVAL_MS)
+                    .setMinUpdateDistanceMeters(DRIVING_MIN_DISTANCE_M)
+                    .setGranularity(Granularity.GRANULARITY_FINE)
+                    .setWaitForAccurateLocation(false)
                     .build()
             }
-            lowBatteryMode -> {
-                // Low-battery (<15%) still saver: every 5 minutes
-                LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, LOW_BATT_STILL_MS)
-                    .setMinUpdateIntervalMillis(120_000L)
-                    .setMinUpdateDistanceMeters(50f)
+            TrackingMode.WALKING -> {
+                // Walking / slow movement: high accuracy every ~8s
+                LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, WALKING_INTERVAL_MS)
+                    .setMinUpdateIntervalMillis(WALKING_MIN_INTERVAL_MS)
+                    .setMinUpdateDistanceMeters(WALKING_MIN_DISTANCE_M)
+                    .setGranularity(Granularity.GRANULARITY_FINE)
+                    .setWaitForAccurateLocation(false)
                     .build()
             }
-            fastMode -> {
-                // Normal moving cadence: 10–15 s for smooth live tracking
-                LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, FAST_INTERVAL_MS)
-                    .setMinUpdateIntervalMillis(FAST_MIN_INTERVAL_MS)
-                    .setMinUpdateDistanceMeters(FAST_MIN_DISTANCE_M)
-                    .build()
-            }
-            else -> {
-                // Normal still cadence: every ~3 minutes to protect battery & cloud quota
+            TrackingMode.STILL -> {
+                // Stationary battery-saver: balanced accuracy every ~2.5 min
                 LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, STILL_INTERVAL_MS)
                     .setMinUpdateIntervalMillis(STILL_MIN_INTERVAL_MS)
                     .setMinUpdateDistanceMeters(STILL_MIN_DISTANCE_M)
+                    .build()
+            }
+            TrackingMode.LOW_BATT_MOVING -> {
+                // Low-battery (<=15%) moving saver: balanced accuracy every 45s
+                LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, LOW_BATT_MOVING_MS)
+                    .setMinUpdateIntervalMillis(25_000L)
+                    .setMinUpdateDistanceMeters(25f)
+                    .build()
+            }
+            TrackingMode.LOW_BATT_STILL -> {
+                // Low-battery (<=15%) still saver: every 5 minutes
+                LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, LOW_BATT_STILL_MS)
+                    .setMinUpdateIntervalMillis(120_000L)
+                    .setMinUpdateDistanceMeters(50f)
                     .build()
             }
         }
@@ -198,42 +259,80 @@ class LocationTrackingService : Service() {
         }
     }
 
-    private fun handleNewLocation(location: Location) {
+    private fun handleNewLocation(location: Location, forceUpload: Boolean = false) {
         val now = System.currentTimeMillis()
+        val recoveringFromGpsOff = forceUpload || lastUploadedStatus != "live"
+
+        // Reject noisy cell-tower / coarse Wi-Fi jumps when we already have a recent accurate fix
+        val accuracy = if (location.hasAccuracy()) location.accuracy else 0f
+        if (!recoveringFromGpsOff && lastSavedLat != null && (now - lastSavedEpochMs) < 30_000L) {
+            val maxAllowedAccuracy = if (currentMode == TrackingMode.DRIVING) 45f else 65f
+            if (accuracy > maxAllowedAccuracy) return
+        }
+
         val speedKmh = (location.speed * 3.6f).coerceAtLeast(0f)
-        val isMovingFast = speedKmh >= MOVING_SPEED_THRESHOLD_KMH
         val battery = deviceStatusMonitor.getBatterySnapshot()
         val lowBattery = battery.percent <= LOW_BATTERY_THRESHOLD_PCT && !battery.isCharging
 
-        // Adaptive cadence + low-battery power-saver switching
-        val desiredFast = if (isMovingFast) {
-            stillSinceEpochMs = null
-            true
-        } else {
-            val firstStill = stillSinceEpochMs ?: now.also { stillSinceEpochMs = it }
-            (now - firstStill) < STILL_DOWNGRADE_AFTER_MS
+        // 3-tier adaptive cadence + low-battery power-saver switching
+        val desiredMode = when {
+            lowBattery && speedKmh >= WALKING_SPEED_THRESHOLD_KMH -> {
+                stillSinceEpochMs = null
+                TrackingMode.LOW_BATT_MOVING
+            }
+            lowBattery -> {
+                val firstStill = stillSinceEpochMs ?: now.also { stillSinceEpochMs = it }
+                if ((now - firstStill) < STILL_DOWNGRADE_AFTER_MS) TrackingMode.LOW_BATT_MOVING
+                else TrackingMode.LOW_BATT_STILL
+            }
+            speedKmh >= DRIVING_SPEED_THRESHOLD_KMH -> {
+                stillSinceEpochMs = null
+                TrackingMode.DRIVING
+            }
+            speedKmh >= WALKING_SPEED_THRESHOLD_KMH -> {
+                stillSinceEpochMs = null
+                TrackingMode.WALKING
+            }
+            else -> {
+                val firstStill = stillSinceEpochMs ?: now.also { stillSinceEpochMs = it }
+                if ((now - firstStill) < STILL_DOWNGRADE_AFTER_MS) {
+                    if (currentMode == TrackingMode.DRIVING) TrackingMode.DRIVING else TrackingMode.WALKING
+                } else {
+                    TrackingMode.STILL
+                }
+            }
         }
 
-        if (desiredFast != currentCadenceFast || lowBattery != currentLowBatteryMode) {
-            requestLocationUpdates(fastMode = desiredFast, lowBatteryMode = lowBattery)
+        if (desiredMode != currentMode) {
+            requestLocationUpdates(desiredMode)
         }
 
-        // Stationary jitter filter: skip duplicate still points (<12m drift within 3 min) to save battery & quota
+        // Stationary jitter filter: skip duplicate still points (<10m drift within 2.5 min)
+        // NEVER skip when recovering from GPS-off so others immediately see "Live" again!
         val prevLat = lastSavedLat
         val prevLng = lastSavedLng
-        if (prevLat != null && prevLng != null && speedKmh < 2f && (now - lastSavedEpochMs) < STILL_INTERVAL_MS) {
+        if (!recoveringFromGpsOff && prevLat != null && prevLng != null && speedKmh < 2f && (now - lastSavedEpochMs) < STILL_INTERVAL_MS) {
             val driftM = com.example.familytracker.domain.RouteTimelineBuilder.haversineMeters(
                 prevLat,
                 prevLng,
                 location.latitude,
                 location.longitude
             )
-            if (driftM < 12.0) return
+            if (driftM < 10.0) return
+        }
+
+        // Compute bearing from previous coordinate if hardware bearing is missing while moving
+        val computedBearing = when {
+            location.hasBearing() && location.bearing != 0f -> location.bearing
+            prevLat != null && prevLng != null && speedKmh >= 2.5f ->
+                computeBearingDegrees(prevLat, prevLng, location.latitude, location.longitude)
+            else -> 0f
         }
 
         lastSavedLat = location.latitude
         lastSavedLng = location.longitude
         lastSavedEpochMs = now
+        lastUploadedStatus = "live"
 
         val session = familyRepository.sessionState.value
         val dateIso = isoDateFormatter.format(Instant.ofEpochMilli(now))
@@ -244,8 +343,8 @@ class LocationTrackingService : Service() {
             lat = location.latitude,
             lng = location.longitude,
             speedKmh = speedKmh,
-            bearingDegrees = if (location.hasBearing()) location.bearing else 0f,
-            accuracyMeters = if (location.hasAccuracy()) location.accuracy else 0f,
+            bearingDegrees = computedBearing,
+            accuracyMeters = accuracy,
             batteryPercent = battery.percent,
             isCharging = battery.isCharging,
             timestampEpochMs = now,
@@ -271,24 +370,43 @@ class LocationTrackingService : Service() {
             lastQueuedCount = queued
 
             val speedLabel = if (speedKmh < 2f) "Still" else "${speedKmh.roundToInt()} km/h"
-            val cadenceLabel = if (currentCadenceFast) "12s cadence" else "3m battery-saver"
+            val cadenceLabel = when (currentMode) {
+                TrackingMode.DRIVING -> "Live 4s"
+                TrackingMode.WALKING -> "Active 8s"
+                TrackingMode.STILL -> "Still saver"
+                TrackingMode.LOW_BATT_MOVING, TrackingMode.LOW_BATT_STILL -> "Low-batt saver"
+            }
             val syncLabel = if (queued == 0) "Synced live" else "$queued queued offline"
             lastNotificationStatus = "$speedLabel · ${battery.percent}% battery · $syncLabel ($cadenceLabel)"
             updateNotification(lastNotificationStatus, allowPauseAction = !session.isChildSession)
         }
     }
 
-    private fun recordStatusOnlyPoint(status: String) {
+    private fun computeBearingDegrees(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Float {
+        val phi1 = Math.toRadians(lat1)
+        val phi2 = Math.toRadians(lat2)
+        val dLambda = Math.toRadians(lng2 - lng1)
+        val y = sin(dLambda) * cos(phi2)
+        val x = cos(phi1) * sin(phi2) - sin(phi1) * cos(phi2) * cos(dLambda)
+        return ((Math.toDegrees(atan2(y, x)) + 360.0) % 360.0).toFloat()
+    }
+
+    private fun recordStatusOnlyPoint(status: String, onlyIfHasCoordinates: Boolean = false) {
         serviceScope.launch {
             val latest = locationDao.observeLatestLocalPoint().first()
+            val lat = latest?.lat ?: 0.0
+            val lng = latest?.lng ?: 0.0
+            if (onlyIfHasCoordinates && lat == 0.0 && lng == 0.0) return@launch
+
             val battery = deviceStatusMonitor.getBatterySnapshot()
             val session = familyRepository.sessionState.value
             val now = System.currentTimeMillis()
+            lastUploadedStatus = status
             val entity = LocationPointEntity(
                 familyId = session.familyId.ifBlank { "local_family" },
                 uid = session.currentUserUid.ifBlank { "local_user" },
-                lat = latest?.lat ?: 0.0,
-                lng = latest?.lng ?: 0.0,
+                lat = lat,
+                lng = lng,
                 speedKmh = 0f,
                 bearingDegrees = 0f,
                 accuracyMeters = 0f,
@@ -410,18 +528,23 @@ class LocationTrackingService : Service() {
         const val ACTION_STOP = "com.example.familytracker.action.STOP_TRACKING"
         const val ACTION_PAUSE_SHARING = "com.example.familytracker.action.PAUSE_SHARING"
 
-        private const val FAST_INTERVAL_MS = 12_000L
-        private const val FAST_MIN_INTERVAL_MS = 8_000L
-        private const val FAST_MIN_DISTANCE_M = 10f
+        private const val DRIVING_INTERVAL_MS = 4_000L
+        private const val DRIVING_MIN_INTERVAL_MS = 2_500L
+        private const val DRIVING_MIN_DISTANCE_M = 5f
 
-        private const val STILL_INTERVAL_MS = 180_000L
+        private const val WALKING_INTERVAL_MS = 8_000L
+        private const val WALKING_MIN_INTERVAL_MS = 5_000L
+        private const val WALKING_MIN_DISTANCE_M = 5f
+
+        private const val STILL_INTERVAL_MS = 150_000L
         private const val STILL_MIN_INTERVAL_MS = 60_000L
-        private const val STILL_MIN_DISTANCE_M = 35f
+        private const val STILL_MIN_DISTANCE_M = 20f
 
-        private const val MOVING_SPEED_THRESHOLD_KMH = 5f
-        private const val STILL_DOWNGRADE_AFTER_MS = 120_000L
+        private const val DRIVING_SPEED_THRESHOLD_KMH = 12f
+        private const val WALKING_SPEED_THRESHOLD_KMH = 3f
+        private const val STILL_DOWNGRADE_AFTER_MS = 90_000L
         private const val LOW_BATTERY_THRESHOLD_PCT = 15
-        private const val LOW_BATT_MOVING_MS = 60_000L
+        private const val LOW_BATT_MOVING_MS = 45_000L
         private const val LOW_BATT_STILL_MS = 300_000L
     }
 }

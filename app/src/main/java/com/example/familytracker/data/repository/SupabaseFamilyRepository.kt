@@ -435,7 +435,7 @@ class SupabaseFamilyRepository @Inject constructor(
             val placeText = when {
                 !row.sharing -> "Location sharing paused"
                 live == null || recordedMs <= 0L -> "Joined · Waiting for GPS fix"
-                else -> placeNameResolver.resolvePlaceName(live.lat, live.lng)
+                else -> placeNameResolver.getCachedPlaceName(live.lat, live.lng)
                     ?: "%.4f° N, %.4f° E".format(live.lat, live.lng)
             }
 
@@ -464,6 +464,108 @@ class SupabaseFamilyRepository @Inject constructor(
         }.sortedWith(compareByDescending<FamilyMember> { it.isCurrentUser }.thenBy { it.name })
 
         _members.value = mapped
+
+        // Resolve uncached street names asynchronously so live map markers never wait on Geocoder
+        repoScope.launch {
+            var changed = false
+            val updated = _members.value.map { member ->
+                if (!member.sharing || member.lastUpdatedEpochMs <= 0L) return@map member
+                if (placeNameResolver.getCachedPlaceName(member.lat, member.lng) != null) return@map member
+                val resolved = placeNameResolver.resolvePlaceName(member.lat, member.lng)
+                if (!resolved.isNullOrBlank() && resolved != member.placeLabel) {
+                    changed = true
+                    member.copy(placeLabel = resolved)
+                } else {
+                    member
+                }
+            }
+            if (changed) _members.value = updated
+        }
+    }
+
+    private suspend fun refreshLiveLocationsOnly(familyId: String) {
+        val currentMembers = _members.value
+        if (currentMembers.isEmpty()) {
+            refreshFamilyRosterAndLocations(familyId)
+            return
+        }
+
+        val liveRows = runCatching {
+            supabase.postgrest.from("live_locations")
+                .select {
+                    filter { eq("family_id", familyId) }
+                }
+                .decodeList<LiveLocationRowDto>()
+        }.getOrElse { return }
+
+        val liveByUid = liveRows.associateBy { it.userId }
+        val now = System.currentTimeMillis()
+
+        val updated = currentMembers.map { member ->
+            val live = liveByUid[member.uid] ?: return@map member
+            val recordedMs = live.recordedAt?.let {
+                runCatching { Instant.parse(it).toEpochMilli() }.getOrDefault(0L)
+            } ?: 0L
+            val ageMs = if (recordedMs > 0L) (now - recordedMs).coerceAtLeast(0L) else Long.MAX_VALUE
+
+            val status = when {
+                !member.sharing -> MemberStatus.PAUSED
+                recordedMs <= 0L -> MemberStatus.OFFLINE
+                live.status.equals("location_off", true) -> MemberStatus.LOCATION_OFF
+                live.status.equals("paused", true) -> MemberStatus.PAUSED
+                ageMs > TimeUnit.MINUTES.toMillis(30) -> MemberStatus.OFFLINE
+                ageMs > TimeUnit.MINUTES.toMillis(3) -> MemberStatus.STALE
+                else -> MemberStatus.LIVE
+            }
+
+            val updatedLabel = when {
+                !member.sharing -> "Paused"
+                recordedMs <= 0L -> "Waiting for GPS"
+                ageMs < 30_000L -> "Just now"
+                ageMs < 60_000L -> "${ageMs / 1000L}s ago"
+                ageMs < 3_600_000L -> "${ageMs / 60_000L}m ago"
+                else -> "${ageMs / 3_600_000L}h ago"
+            }
+
+            val cachedPlace = placeNameResolver.getCachedPlaceName(live.lat, live.lng)
+            val placeText = when {
+                !member.sharing -> "Location sharing paused"
+                recordedMs <= 0L -> "Joined · Waiting for GPS fix"
+                cachedPlace != null -> cachedPlace
+                else -> member.placeLabel.ifBlank { "%.4f° N, %.4f° E".format(live.lat, live.lng) }
+            }
+
+            member.copy(
+                lat = live.lat,
+                lng = live.lng,
+                speedKmh = live.speed.toFloat(),
+                bearingDegrees = live.bearing.toFloat(),
+                batteryPercent = live.battery,
+                lastUpdatedEpochMs = recordedMs,
+                lastUpdatedLabel = updatedLabel,
+                placeLabel = placeText,
+                status = status
+            )
+        }
+
+        _members.value = updated
+
+        // Background geocode if moved to a new ~110m grid cell
+        repoScope.launch {
+            var changed = false
+            val geocoded = _members.value.map { member ->
+                if (!member.sharing || member.lastUpdatedEpochMs <= 0L) return@map member
+                if (placeNameResolver.getCachedPlaceName(member.lat, member.lng) != null) return@map member
+                val resolved = placeNameResolver.resolvePlaceName(member.lat, member.lng)
+                if (!resolved.isNullOrBlank() && resolved != member.placeLabel) {
+                    changed = true
+                    member.copy(placeLabel = resolved)
+                } else {
+                    member
+                }
+            }
+            if (changed) _members.value = geocoded
+        }
     }
 
     private fun attachRealtime(familyId: String) {
@@ -472,6 +574,16 @@ class SupabaseFamilyRepository @Inject constructor(
         activeFamilyObserved = familyId
 
         realtimeJob = repoScope.launch {
+            // Lightweight fallback poller so live vehicle movement & GPS recovery never stall on cellular handoffs
+            launch {
+                while (true) {
+                    delay(10_000L)
+                    if (connectivityMonitor.isOnlineNow()) {
+                        refreshLiveLocationsOnly(familyId)
+                    }
+                }
+            }
+
             runCatching {
                 val channel = supabase.realtime.channel("famshare-$familyId")
                 activeChannel = channel
@@ -492,7 +604,7 @@ class SupabaseFamilyRepository @Inject constructor(
                 }
                 launch {
                     liveChanges.collect {
-                        refreshFamilyRosterAndLocations(familyId)
+                        refreshLiveLocationsOnly(familyId)
                     }
                 }
             }
