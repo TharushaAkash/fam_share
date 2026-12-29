@@ -182,5 +182,8 @@ data class UserSessionState(
     val mapStyleMode: MapStyleMode = MapStyleMode.AUTO,
     val previewState: ScreenPreviewState = ScreenPreviewState.LIVE,
     val showFloatingStatePill: Boolean = true,
-    val queuedOfflinePoints: Int = 14
+    val queuedOfflinePoints: Int = 14,
+    val homeLat: Double? = null,
+    val homeLng: Double? = null,
+    val homeLabel: String? = null
 )

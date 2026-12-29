@@ -322,13 +322,19 @@ fun HomeScreen(
     var selectedMemberUid by rememberSaveable { mutableStateOf<String?>(null) }
     var is3dEnabled by rememberSaveable { mutableStateOf(false) }
 
-    var cameraCommand by androidx.compose.runtime.remember {
-        mutableStateOf<MapCameraCommand>(
-            MapCameraCommand.CenterOn(6.9135, 79.8655, zoom = 13.0, token = 0)
-        )
-    }
     var cameraToken by rememberSaveable { mutableIntStateOf(0) }
-    var hasAutoCenteredOnRealFix by rememberSaveable { mutableStateOf(false) }
+    var cameraCommand by androidx.compose.runtime.remember {
+        val validPts = members.map { it.lat to it.lng }.filter { it.first != 0.0 || it.second != 0.0 }
+        val initial: MapCameraCommand = when {
+            validPts.size == 1 -> MapCameraCommand.CenterOn(validPts.first().first, validPts.first().second, zoom = 15.6, token = 0)
+            validPts.size > 1 -> MapCameraCommand.FitPoints(validPts, bottomPaddingDp = 240, token = 0)
+            else -> MapCameraCommand.CenterOn(6.9135, 79.8655, zoom = 13.0, token = 0)
+        }
+        mutableStateOf(initial)
+    }
+    // Non-saveable so every time the user returns to Home from Settings/Family/Detail,
+    // the map automatically centers on live family coordinates without needing to tap Recenter
+    var hasAutoCenteredThisVisit by androidx.compose.runtime.remember { mutableStateOf(false) }
 
     val haptics = LocalHapticFeedback.current
     val ext = FamTheme.colors
@@ -338,15 +344,15 @@ fun HomeScreen(
         ScreenPreviewState.LIVE, ScreenPreviewState.OFFLINE -> members
     }
 
-    // Auto-center the MapLibre camera once real family GPS coordinates arrive
+    // Auto-center the MapLibre camera whenever real family GPS coordinates are available on Home entry
     LaunchedEffect(members.size, members.firstOrNull()?.lat, members.firstOrNull()?.lng) {
-        if (!hasAutoCenteredOnRealFix && members.isNotEmpty()) {
+        if (!hasAutoCenteredThisVisit && members.isNotEmpty()) {
             val validPts = members.map { it.lat to it.lng }.filter { it.first != 0.0 || it.second != 0.0 }
             if (validPts.isNotEmpty()) {
-                hasAutoCenteredOnRealFix = true
+                hasAutoCenteredThisVisit = true
                 cameraToken++
                 cameraCommand = if (validPts.size == 1) {
-                    MapCameraCommand.CenterOn(validPts.first().first, validPts.first().second, zoom = 15.2, token = cameraToken)
+                    MapCameraCommand.CenterOn(validPts.first().first, validPts.first().second, zoom = 15.6, token = cameraToken)
                 } else {
                     MapCameraCommand.FitPoints(validPts, bottomPaddingDp = 240, token = cameraToken)
                 }

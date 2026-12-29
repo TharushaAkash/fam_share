@@ -309,6 +309,16 @@ class FakeFamilyRepository @Inject constructor(
         context.dataStore.edit { it[Keys.HISTORY_VISIBLE] = visible }
     }
 
+    override suspend fun setHomeLocation(lat: Double, lng: Double, label: String?) {
+        _sessionState.update { it.copy(homeLat = lat, homeLng = lng, homeLabel = label) }
+    }
+
+    override suspend fun clearHomeLocation() {
+        _sessionState.update { it.copy(homeLat = null, homeLng = null, homeLabel = null) }
+    }
+
+    override suspend fun clearMyRouteHistory(): Result<Unit> = Result.success(Unit)
+
     override suspend fun updateProfilePhoto(photoDataUri: String): Result<Unit> {
         _members.update { list ->
             list.map { if (it.isCurrentUser) it.copy(photoUrl = photoDataUri) else it }

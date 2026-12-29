@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.doublePreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -112,6 +113,9 @@ class SupabaseFamilyRepository @Inject constructor(
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val MAP_STYLE_MODE = stringPreferencesKey("map_style_mode")
         val SHOW_STATE_PILL = booleanPreferencesKey("show_state_pill")
+        val HOME_LAT = doublePreferencesKey("home_lat")
+        val HOME_LNG = doublePreferencesKey("home_lng")
+        val HOME_LABEL = stringPreferencesKey("home_label")
     }
 
     private val _isSessionHydrated = MutableStateFlow(false)
@@ -188,7 +192,10 @@ class SupabaseFamilyRepository @Inject constructor(
                         isChildSession = cachedIsChild,
                         themeMode = theme,
                         mapStyleMode = mapStyle,
-                        showFloatingStatePill = prefs[Keys.SHOW_STATE_PILL] ?: false
+                        showFloatingStatePill = prefs[Keys.SHOW_STATE_PILL] ?: false,
+                        homeLat = prefs[Keys.HOME_LAT],
+                        homeLng = prefs[Keys.HOME_LNG],
+                        homeLabel = prefs[Keys.HOME_LABEL]
                     )
                 }
                 _isSessionHydrated.value = true
@@ -843,6 +850,44 @@ class SupabaseFamilyRepository @Inject constructor(
         }
     }
 
+    override suspend fun setHomeLocation(lat: Double, lng: Double, label: String?) {
+        val cleanLabel = label?.trim()?.takeIf { it.isNotBlank() }
+            ?: placeNameResolver.resolvePlaceName(lat, lng)
+            ?: "%.4f° N, %.4f° E".format(lat, lng)
+        _sessionState.update {
+            it.copy(homeLat = lat, homeLng = lng, homeLabel = cleanLabel)
+        }
+        context.supabasePrefsStore.edit {
+            it[Keys.HOME_LAT] = lat
+            it[Keys.HOME_LNG] = lng
+            it[Keys.HOME_LABEL] = cleanLabel
+        }
+    }
+
+    override suspend fun clearHomeLocation() {
+        _sessionState.update {
+            it.copy(homeLat = null, homeLng = null, homeLabel = null)
+        }
+        context.supabasePrefsStore.edit {
+            it.remove(Keys.HOME_LAT)
+            it.remove(Keys.HOME_LNG)
+            it.remove(Keys.HOME_LABEL)
+        }
+    }
+
+    override suspend fun clearMyRouteHistory(): Result<Unit> {
+        val uid = supabase.auth.currentUserOrNull()?.id ?: _sessionState.value.currentUserUid
+        if (uid.isBlank()) return Result.failure(IllegalStateException("Not signed in."))
+        return runCatching {
+            if (connectivityMonitor.isOnlineNow()) {
+                supabase.postgrest.from("location_history").delete {
+                    filter { eq("user_id", uid) }
+                }
+            }
+            locationDao.deleteCachedHistoryForUser(uid)
+        }
+    }
+
     override suspend fun setThemeMode(mode: AppThemeMode) {
         _sessionState.update { it.copy(themeMode = mode) }
         context.supabasePrefsStore.edit { it[Keys.THEME_MODE] = mode.name }
@@ -1092,7 +1137,15 @@ class SupabaseFamilyRepository @Inject constructor(
                     timeLabel = timeFmt.format(Instant.ofEpochMilli(entity.timestampEpochMs))
                 )
             }
-            RouteTimelineBuilder.build(memberUid = memberUid, isoDate = isoDate, rawPoints = routePoints)
+            val sess = _sessionState.value
+            val isMyHistory = memberUid == sess.currentUserUid
+            RouteTimelineBuilder.build(
+                memberUid = memberUid,
+                isoDate = isoDate,
+                rawPoints = routePoints,
+                homeLat = if (isMyHistory) sess.homeLat else null,
+                homeLng = if (isMyHistory) sess.homeLng else null
+            )
         }
     }
 

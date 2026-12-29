@@ -105,10 +105,17 @@ class LocationSyncManager @Inject constructor(
                 }
 
                 // 2. Batch-insert real outdoor movement fixes into 30-day location_history
-                // Reject noisy indoor GPS drift (accuracy > 35m or sub-120m stationary jitter at home)
+                // Reject noisy indoor GPS drift (accuracy > 35m or movement inside user's Home zone)
+                val homeLat = session.homeLat
+                val homeLng = session.homeLng
                 val validHistoryPoints = batch.filter { pt ->
                     if (pt.status != "live" || (pt.lat == 0.0 && pt.lng == 0.0)) return@filter false
                     if (pt.accuracyMeters > 35f) return@filter false
+
+                    val isInsideHome = homeLat != null && homeLng != null &&
+                        com.example.familytracker.domain.RouteTimelineBuilder.haversineMeters(
+                            homeLat, homeLng, pt.lat, pt.lng
+                        ) <= 150.0
 
                     val isFirstAnchor = lastHistoryLat == null || lastHistoryLng == null
                     if (isFirstAnchor) {
@@ -116,6 +123,14 @@ class LocationSyncManager @Inject constructor(
                         lastHistoryLat = pt.lat
                         lastHistoryLng = pt.lng
                         return@filter true
+                    }
+
+                    // If user set Home and is still inside the 150m Home zone, skip indoor walking points
+                    if (isInsideHome) {
+                        val lastWasInsideHome = com.example.familytracker.domain.RouteTimelineBuilder.haversineMeters(
+                            homeLat!!, homeLng!!, lastHistoryLat!!, lastHistoryLng!!
+                        ) <= 150.0
+                        if (lastWasInsideHome) return@filter false
                     }
 
                     val elapsedMs = pt.timestampEpochMs - lastHistoryUploadEpochMs

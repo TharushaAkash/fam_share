@@ -50,4 +50,7 @@ interface LocationDao {
 
     @Query("DELETE FROM cached_history_points WHERE timestampEpochMs < :cutoffEpochMs")
     suspend fun pruneCachedHistoryOlderThan(cutoffEpochMs: Long)
+
+    @Query("DELETE FROM cached_history_points WHERE uid = :uid")
+    suspend fun deleteCachedHistoryForUser(uid: String)
 }

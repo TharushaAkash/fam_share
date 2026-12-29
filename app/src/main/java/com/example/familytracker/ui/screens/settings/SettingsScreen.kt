@@ -38,7 +38,9 @@ import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.InstallMobile
+import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PauseCircle
 import androidx.compose.material.icons.rounded.Refresh
@@ -76,6 +78,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.familytracker.BuildConfig
 import com.example.familytracker.data.device.ConnectivityMonitor
 import com.example.familytracker.data.device.DeviceStatusMonitor
+import com.example.familytracker.data.device.PlaceNameResolver
 import com.example.familytracker.data.device.ProfilePhotoProcessor
 import com.example.familytracker.data.local.dao.LocationDao
 import com.example.familytracker.data.local.entity.LocationPointEntity
@@ -114,6 +117,7 @@ import com.example.familytracker.ui.theme.tabular
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
@@ -125,14 +129,14 @@ class SettingsViewModel @Inject constructor(
     private val repository: FamilyRepository,
     private val serviceController: LocationServiceController,
     private val deviceStatusMonitor: DeviceStatusMonitor,
+    private val placeNameResolver: PlaceNameResolver,
     private val connectivityMonitor: ConnectivityMonitor,
     private val locationSyncManager: LocationSyncManager,
     private val syncScheduler: SyncScheduler,
     private val appUpdateManager: AppUpdateManager,
-    locationDao: LocationDao
+    private val locationDao: LocationDao
 ) : ViewModel() {
     val session = repository.sessionState
-    val members = repository.members
     val isTrackingRunning: StateFlow<Boolean> = serviceController.isTrackingRunning
     val isOnline: StateFlow<Boolean> = connectivityMonitor
         .observeIsOnline()
@@ -146,13 +150,136 @@ class SettingsViewModel @Inject constructor(
         .observeLatestLocalPoint()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
+    // Overlay real-time local GPS & battery status onto current user so Settings never shows stale GPS OFF
+    val members: StateFlow<List<FamilyMember>> = combine(
+        repository.members,
+        latestLocalPoint,
+        deviceStatusMonitor.observeSystemLocationEnabled(),
+        repository.sessionState
+    ) { list, localPoint, gpsOn, sess ->
+        val battery = deviceStatusMonitor.getBatterySnapshot()
+        list.map { member ->
+            if (!member.isCurrentUser) member
+            else {
+                val effectiveStatus = when {
+                    sess.isSharingPaused -> MemberStatus.PAUSED
+                    !gpsOn -> MemberStatus.LOCATION_OFF
+                    !deviceStatusMonitor.hasAnyLocationPermission() -> MemberStatus.LOCATION_OFF
+                    else -> MemberStatus.LIVE
+                }
+                val hasRealLocalCoord = localPoint != null && (localPoint.lat != 0.0 || localPoint.lng != 0.0)
+                member.copy(
+                    lat = if (hasRealLocalCoord) localPoint.lat else member.lat,
+                    lng = if (hasRealLocalCoord) localPoint.lng else member.lng,
+                    batteryPercent = battery.percent,
+                    isCharging = battery.isCharging,
+                    status = effectiveStatus
+                )
+            }
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), repository.members.value)
+
     val updateState: StateFlow<AppUpdateUiState> = appUpdateManager.uiState
 
     var isUpdatingPhoto by mutableStateOf(false)
         private set
 
+    var isSettingHome by mutableStateOf(false)
+        private set
+
+    var isDeletingHistory by mutableStateOf(false)
+        private set
+
     var photoError by mutableStateOf<String?>(null)
         private set
+
+    var actionSuccessMessage by mutableStateOf<String?>(null)
+        private set
+
+    fun clearActionSuccessMessage() {
+        actionSuccessMessage = null
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    fun setCurrentLocationAsHome(context: Context) {
+        viewModelScope.launch {
+            isSettingHome = true
+            photoError = null
+            actionSuccessMessage = null
+
+            val local = latestLocalPoint.value
+            val currentMe = members.value.find { it.isCurrentUser }
+
+            val candidateLat = when {
+                local != null && (local.lat != 0.0 || local.lng != 0.0) -> local.lat
+                currentMe != null && (currentMe.lat != 0.0 || currentMe.lng != 0.0) -> currentMe.lat
+                else -> null
+            }
+            val candidateLng = when {
+                local != null && (local.lat != 0.0 || local.lng != 0.0) -> local.lng
+                currentMe != null && (currentMe.lat != 0.0 || currentMe.lng != 0.0) -> currentMe.lng
+                else -> null
+            }
+
+            if (candidateLat != null && candidateLng != null) {
+                val label = placeNameResolver.resolvePlaceName(candidateLat, candidateLng)
+                repository.setHomeLocation(candidateLat, candidateLng, label)
+                actionSuccessMessage = "Home location saved (${label ?: "%.4f, %.4f".format(candidateLat, candidateLng)})."
+                isSettingHome = false
+                return@launch
+            }
+
+            if (!deviceStatusMonitor.hasAnyLocationPermission() || !deviceStatusMonitor.isSystemLocationEnabled()) {
+                photoError = "Turn on GPS and grant location permission to set your current location as Home."
+                isSettingHome = false
+                return@launch
+            }
+
+            // Fallback: request a fresh single GPS fix directly from FusedLocationProviderClient
+            val fused = com.google.android.gms.location.LocationServices.getFusedLocationProviderClient(context)
+            fused.getCurrentLocation(com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY, null)
+                .addOnSuccessListener { loc ->
+                    viewModelScope.launch {
+                        if (loc != null) {
+                            val label = placeNameResolver.resolvePlaceName(loc.latitude, loc.longitude)
+                            repository.setHomeLocation(loc.latitude, loc.longitude, label)
+                            actionSuccessMessage = "Home location saved (${label ?: "%.4f, %.4f".format(loc.latitude, loc.longitude)})."
+                        } else {
+                            photoError = "Could not get a GPS fix yet. Step near a window or wait a few seconds and try again."
+                        }
+                        isSettingHome = false
+                    }
+                }
+                .addOnFailureListener {
+                    photoError = "Could not read current location. Please try again."
+                    isSettingHome = false
+                }
+        }
+    }
+
+    fun clearHomeLocation() {
+        viewModelScope.launch {
+            repository.clearHomeLocation()
+            actionSuccessMessage = "Home location cleared."
+        }
+    }
+
+    fun deleteMyRouteHistory() {
+        viewModelScope.launch {
+            isDeletingHistory = true
+            photoError = null
+            actionSuccessMessage = null
+            repository.clearMyRouteHistory().fold(
+                onSuccess = {
+                    actionSuccessMessage = "Your route history has been permanently deleted."
+                },
+                onFailure = { err ->
+                    photoError = err.message ?: "Could not delete route history. Check your internet connection."
+                }
+            )
+            isDeletingHistory = false
+        }
+    }
 
     fun onProfilePhotoPicked(context: Context, uri: Uri) {
         viewModelScope.launch {
@@ -294,13 +421,20 @@ fun SettingsRoute(
         latestLocalPoint = latestLocalPoint,
         updateState = updateState,
         isUpdatingPhoto = viewModel.isUpdatingPhoto,
+        isSettingHome = viewModel.isSettingHome,
+        isDeletingHistory = viewModel.isDeletingHistory,
         photoError = viewModel.photoError,
+        actionSuccessMessage = viewModel.actionSuccessMessage,
         onPickProfilePhoto = {
             photoPickerLauncher.launch(
                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
             )
         },
         onDismissPhotoError = viewModel::clearPhotoError,
+        onDismissSuccessMessage = viewModel::clearActionSuccessMessage,
+        onSetCurrentLocationAsHome = { viewModel.setCurrentLocationAsHome(context) },
+        onClearHomeLocation = viewModel::clearHomeLocation,
+        onDeleteMyRouteHistory = viewModel::deleteMyRouteHistory,
         onCheckForUpdates = viewModel::checkForUpdates,
         onDownloadUpdate = viewModel::downloadUpdate,
         onCancelDownload = viewModel::cancelUpdateDownload,
@@ -340,9 +474,16 @@ fun SettingsScreen(
     latestLocalPoint: LocationPointEntity? = null,
     updateState: AppUpdateUiState = AppUpdateUiState.Idle,
     isUpdatingPhoto: Boolean = false,
+    isSettingHome: Boolean = false,
+    isDeletingHistory: Boolean = false,
     photoError: String? = null,
+    actionSuccessMessage: String? = null,
     onPickProfilePhoto: () -> Unit = {},
     onDismissPhotoError: () -> Unit = {},
+    onDismissSuccessMessage: () -> Unit = {},
+    onSetCurrentLocationAsHome: () -> Unit = {},
+    onClearHomeLocation: () -> Unit = {},
+    onDeleteMyRouteHistory: () -> Unit = {},
     onCheckForUpdates: () -> Unit = {},
     onDownloadUpdate: (AppReleaseInfo) -> Unit = {},
     onCancelDownload: () -> Unit = {},
@@ -355,7 +496,41 @@ fun SettingsScreen(
     var showSignOutDialog by remember { mutableStateOf(false) }
     var showLeaveFamilyDialog by remember { mutableStateOf(false) }
     var showDeleteFamilyDialog by remember { mutableStateOf(false) }
+    var showDeleteHistoryDialog by remember { mutableStateOf(false) }
     val ext = FamTheme.colors
+
+    if (showDeleteHistoryDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteHistoryDialog = false },
+            shape = RoundedCornerShape(24.dp),
+            title = { Text("Delete route history?", style = MaterialTheme.typography.headlineSmall) },
+            text = {
+                Text(
+                    "This permanently deletes all of your saved 30-day route history from both the cloud and this phone. Your live location sharing will continue normally.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteHistoryDialog = false
+                        onDeleteMyRouteHistory()
+                    }
+                ) {
+                    Text(
+                        "Delete history",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteHistoryDialog = false }) {
+                    Text("Cancel", style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        )
+    }
 
     if (showDeleteFamilyDialog) {
         AlertDialog(
@@ -497,11 +672,23 @@ fun SettingsScreen(
             if (photoError != null) {
                 item {
                     StatusBanner(
-                        title = "Profile photo update failed",
+                        title = "Action could not complete",
                         subtitle = photoError,
                         tone = BannerTone.ERROR,
                         actionLabel = "Dismiss",
                         onActionClick = onDismissPhotoError
+                    )
+                }
+            }
+
+            if (actionSuccessMessage != null) {
+                item {
+                    StatusBanner(
+                        title = "Updated",
+                        subtitle = actionSuccessMessage,
+                        tone = BannerTone.INFO,
+                        actionLabel = "OK",
+                        onActionClick = onDismissSuccessMessage
                     )
                 }
             }
@@ -603,6 +790,99 @@ fun SettingsScreen(
                                     imageVector = Icons.Rounded.ChevronRight,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    // 2b. Home Location & Route History Management
+                    item {
+                        SettingsGroupCard(sectionLabel = "HOME ZONE & ROUTE HISTORY") {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                            ) {
+                                IconBadge(icon = Icons.Rounded.Home)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Home location",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = if (session.homeLat != null && session.homeLng != null) {
+                                            session.homeLabel?.takeIf { it.isNotBlank() }
+                                                ?: "%.4f° N, %.4f° E".format(session.homeLat, session.homeLng)
+                                        } else {
+                                            "Not set · Set Home so indoor walking isn't logged as trips"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                SecondaryButton(
+                                    text = if (isSettingHome) "Saving..." else if (session.homeLat != null) "Update to current" else "Set current as Home",
+                                    leadingIcon = Icons.Rounded.MyLocation,
+                                    enabled = !isSettingHome,
+                                    onClick = onSetCurrentLocationAsHome,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (session.homeLat != null) {
+                                    TextButton(
+                                        onClick = onClearHomeLocation,
+                                        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                                    ) {
+                                        Text(
+                                            text = "Clear",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 56.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable(enabled = !isDeletingHistory) { showDeleteHistoryDialog = true }
+                                    .padding(vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                            ) {
+                                IconBadge(
+                                    icon = Icons.Rounded.DeleteForever,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (isDeletingHistory) "Deleting route history..." else "Delete my route history",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                    Text(
+                                        text = "Clears all saved trips from cloud and this device",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.Rounded.ChevronRight,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error.copy(alpha = 0.7f)
                                 )
                             }
                         }
@@ -1133,19 +1413,22 @@ private fun SettingsGroupCard(
 }
 
 @Composable
-private fun IconBadge(icon: ImageVector) {
-    val ext = FamTheme.colors
+private fun IconBadge(
+    icon: ImageVector,
+    tint: Color = FamTheme.colors.onAccentContainer,
+    containerColor: Color = FamTheme.colors.accentContainer
+) {
     Box(
         modifier = Modifier
             .size(40.dp)
             .clip(RoundedCornerShape(14.dp))
-            .background(ext.accentContainer),
+            .background(containerColor),
         contentAlignment = Alignment.Center
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = ext.onAccentContainer,
+            tint = tint,
             modifier = Modifier.size(20.dp)
         )
     }

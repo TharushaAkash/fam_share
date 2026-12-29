@@ -58,6 +58,9 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
+import com.example.familytracker.data.device.DeviceStatusMonitor
+import com.example.familytracker.data.device.PlaceNameResolver
+import com.example.familytracker.data.local.dao.LocationDao
 import com.example.familytracker.data.repository.FamilyRepository
 import com.example.familytracker.domain.model.FamilyMember
 import com.example.familytracker.domain.model.FamilyRole
@@ -80,16 +83,62 @@ import com.example.familytracker.ui.theme.FamTheme
 import com.example.familytracker.ui.theme.FamilyTrackerTheme
 import com.example.familytracker.ui.theme.tabular
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 @HiltViewModel
 class FamilyViewModel @Inject constructor(
-    private val repository: FamilyRepository
+    private val repository: FamilyRepository,
+    private val deviceStatusMonitor: DeviceStatusMonitor,
+    private val placeNameResolver: PlaceNameResolver,
+    private val locationDao: LocationDao
 ) : ViewModel() {
     val session = repository.sessionState
-    val members = repository.members
     val invite = repository.activeInvite
+
+    val members: StateFlow<List<FamilyMember>> = combine(
+        repository.members,
+        locationDao.observeLatestLocalPoint(),
+        deviceStatusMonitor.observeSystemLocationEnabled(),
+        repository.sessionState
+    ) { list, localPoint, gpsOn, sess ->
+        val battery = deviceStatusMonitor.getBatterySnapshot()
+        list.map { member ->
+            if (!member.isCurrentUser) member
+            else {
+                val effectiveStatus = when {
+                    sess.isSharingPaused -> MemberStatus.PAUSED
+                    !gpsOn -> MemberStatus.LOCATION_OFF
+                    !deviceStatusMonitor.hasAnyLocationPermission() -> MemberStatus.LOCATION_OFF
+                    else -> MemberStatus.LIVE
+                }
+                val livePlace = when {
+                    sess.isSharingPaused -> "Location sharing paused by you"
+                    !gpsOn -> "System GPS is turned off"
+                    localPoint != null && localPoint.status == "live" ->
+                        placeNameResolver.getCachedPlaceName(localPoint.lat, localPoint.lng)
+                            ?: member.placeLabel
+                    else -> member.placeLabel
+                }
+                val hasRealLocalCoord = localPoint != null && (localPoint.lat != 0.0 || localPoint.lng != 0.0)
+                member.copy(
+                    lat = if (hasRealLocalCoord) localPoint.lat else member.lat,
+                    lng = if (hasRealLocalCoord) localPoint.lng else member.lng,
+                    speedKmh = if (effectiveStatus == MemberStatus.LIVE && localPoint != null) localPoint.speedKmh else 0f,
+                    bearingDegrees = localPoint?.bearingDegrees ?: member.bearingDegrees,
+                    batteryPercent = battery.percent,
+                    isCharging = battery.isCharging,
+                    status = effectiveStatus,
+                    placeLabel = livePlace,
+                    lastUpdatedLabel = if (localPoint != null && effectiveStatus == MemberStatus.LIVE) "Just now" else member.lastUpdatedLabel
+                )
+            }
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), repository.members.value)
 
     fun regenerateQr() {
         viewModelScope.launch { repository.regenerateInviteCode() }

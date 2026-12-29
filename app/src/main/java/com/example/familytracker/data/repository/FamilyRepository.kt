@@ -38,6 +38,9 @@ interface FamilyRepository {
 
     suspend fun setSharingPaused(paused: Boolean)
     suspend fun setHistoryVisible(visible: Boolean)
+    suspend fun setHomeLocation(lat: Double, lng: Double, label: String?)
+    suspend fun clearHomeLocation()
+    suspend fun clearMyRouteHistory(): Result<Unit>
     suspend fun updateProfilePhoto(photoDataUri: String): Result<Unit>
     suspend fun setThemeMode(mode: AppThemeMode)
     suspend fun setMapStyleMode(mode: MapStyleMode)

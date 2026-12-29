@@ -29,7 +29,9 @@ object RouteTimelineBuilder {
     fun build(
         memberUid: String,
         isoDate: String,
-        rawPoints: List<RoutePoint>
+        rawPoints: List<RoutePoint>,
+        homeLat: Double? = null,
+        homeLng: Double? = null
     ): DayRouteHistory {
         val sorted = rawPoints.sortedBy { it.timestampEpochMs }
         if (sorted.isEmpty()) {
@@ -60,6 +62,7 @@ object RouteTimelineBuilder {
 
         if (cleaned.size == 1) {
             val only = cleaned.first()
+            val atHome = isNearHome(only.lat, only.lng, homeLat, homeLng)
             return DayRouteHistory(
                 memberUid = memberUid,
                 isoDate = isoDate,
@@ -68,9 +71,9 @@ object RouteTimelineBuilder {
                     TimelineSegment(
                         id = "stop_0",
                         type = TimelineSegmentType.STOP,
-                        title = "Stayed at location",
+                        title = if (atHome) "Home" else "Stayed at location",
                         timeRangeLabel = only.timeLabel,
-                        subtitle = "No trips outside this area · Battery ${only.batteryPercent}%",
+                        subtitle = if (atHome) "At Home · Battery ${only.batteryPercent}%" else "No trips outside this area · Battery ${only.batteryPercent}%",
                         durationLabel = "Single fix",
                         startPointIndex = 0,
                         endPointIndex = 0
@@ -83,13 +86,16 @@ object RouteTimelineBuilder {
             )
         }
 
-        // Step 2: Check if the entire day stayed within a single home/stay zone (<150m max excursion)
+        // Step 2: Check if the entire day stayed within Home or a single stay zone (<150m max excursion)
         val origin = cleaned.first()
+        val stayedAtHomeAllDay = homeLat != null && homeLng != null &&
+            cleaned.all { haversineMeters(homeLat, homeLng, it.lat, it.lng) < MIN_REAL_TRIP_EXCURSION_METERS }
         val maxDayExcursion = cleaned.maxOf { haversineMeters(origin.lat, origin.lng, it.lat, it.lng) }
-        if (maxDayExcursion < MIN_REAL_TRIP_EXCURSION_METERS) {
-            val medianLat = cleaned.map { it.lat }.sorted()[cleaned.size / 2]
-            val medianLng = cleaned.map { it.lng }.sorted()[cleaned.size / 2]
+        if (stayedAtHomeAllDay || maxDayExcursion < MIN_REAL_TRIP_EXCURSION_METERS) {
+            val medianLat = if (stayedAtHomeAllDay && homeLat != null) homeLat else cleaned.map { it.lat }.sorted()[cleaned.size / 2]
+            val medianLng = if (stayedAtHomeAllDay && homeLng != null) homeLng else cleaned.map { it.lng }.sorted()[cleaned.size / 2]
             val last = cleaned.last()
+            val atHome = stayedAtHomeAllDay || isNearHome(medianLat, medianLng, homeLat, homeLng)
             val anchorPoint = last.copy(
                 lat = medianLat,
                 lng = medianLng,
@@ -104,9 +110,9 @@ object RouteTimelineBuilder {
                     TimelineSegment(
                         id = "stop_home",
                         type = TimelineSegmentType.STOP,
-                        title = "Stayed at location",
+                        title = if (atHome) "Home" else "Stayed at location",
                         timeRangeLabel = "${origin.timeLabel} – ${last.timeLabel}",
-                        subtitle = "No trips outside this area · Battery ${last.batteryPercent}%",
+                        subtitle = if (atHome) "Stayed at Home · No trips outside · Battery ${last.batteryPercent}%" else "No trips outside this area · Battery ${last.batteryPercent}%",
                         durationLabel = formatDuration(stayDurationMs),
                         startPointIndex = 0,
                         endPointIndex = 0
@@ -120,8 +126,8 @@ object RouteTimelineBuilder {
         }
 
         // Step 3: Segment into Stops and real outdoor Trips (filtering sub-150m indoor drift trips)
-        val rawSegments = segmentTimeline(cleaned)
-        val mergedSegments = mergeFakeMicroTrips(cleaned, rawSegments)
+        val rawSegments = segmentTimeline(cleaned, homeLat, homeLng)
+        val mergedSegments = mergeFakeMicroTrips(cleaned, rawSegments, homeLat, homeLng)
 
         // Step 4: Compute distance, moving time & top speed ONLY from real outdoor Trips
         var totalTripDistanceMeters = 0.0
@@ -160,7 +166,16 @@ object RouteTimelineBuilder {
         )
     }
 
-    private fun segmentTimeline(points: List<RoutePoint>): List<TimelineSegment> {
+    private fun isNearHome(lat: Double, lng: Double, homeLat: Double?, homeLng: Double?): Boolean {
+        if (homeLat == null || homeLng == null) return false
+        return haversineMeters(lat, lng, homeLat, homeLng) <= 160.0
+    }
+
+    private fun segmentTimeline(
+        points: List<RoutePoint>,
+        homeLat: Double?,
+        homeLng: Double?
+    ): List<TimelineSegment> {
         val result = mutableListOf<TimelineSegment>()
         var idx = 0
         var segmentCounter = 0
@@ -184,11 +199,16 @@ object RouteTimelineBuilder {
                 val durationMs = (points[endIdx].timestampEpochMs - startPt.timestampEpochMs).coerceAtLeast(0L)
                 if (durationMs >= MIN_STOP_DURATION_MS || (idx == 0 && endIdx == points.lastIndex)) {
                     val endPt = points[endIdx]
+                    val atHome = isNearHome(startPt.lat, startPt.lng, homeLat, homeLng)
                     result.add(
                         TimelineSegment(
                             id = "seg_${segmentCounter++}",
                             type = TimelineSegmentType.STOP,
-                            title = if (idx == 0) "Start location" else "Stop #${result.count { it.type == TimelineSegmentType.STOP } + 1}",
+                            title = when {
+                                atHome -> "Home"
+                                idx == 0 -> "Start location"
+                                else -> "Stop #${result.count { it.type == TimelineSegmentType.STOP } + 1}"
+                            },
                             timeRangeLabel = "${startPt.timeLabel} – ${endPt.timeLabel}",
                             subtitle = "%.4f° N, %.4f° E · Battery %d%%".format(startPt.lat, startPt.lng, endPt.batteryPercent),
                             durationLabel = formatDuration(durationMs),
@@ -269,7 +289,9 @@ object RouteTimelineBuilder {
      */
     private fun mergeFakeMicroTrips(
         points: List<RoutePoint>,
-        segments: List<TimelineSegment>
+        segments: List<TimelineSegment>,
+        homeLat: Double?,
+        homeLng: Double?
     ): List<TimelineSegment> {
         val normalized = segments.map { seg ->
             if (seg.type != TimelineSegmentType.TRIP) return@map seg
@@ -281,9 +303,10 @@ object RouteTimelineBuilder {
                 if (d > maxExcursion) maxExcursion = d
             }
             if (maxExcursion < MIN_REAL_TRIP_EXCURSION_METERS) {
+                val atHome = isNearHome(start.lat, start.lng, homeLat, homeLng)
                 seg.copy(
                     type = TimelineSegmentType.STOP,
-                    title = "Stayed at location",
+                    title = if (atHome) "Home" else "Stayed at location",
                     subtitle = "%.4f° N, %.4f° E · Battery %d%%".format(start.lat, start.lng, end.batteryPercent),
                     distanceKm = 0f,
                     maxSpeedKmh = 0
