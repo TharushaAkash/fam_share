@@ -26,8 +26,8 @@ android {
         applicationId = "com.example.familytracker"
         minSdk = 26
         targetSdk = 36
-        versionCode = 9
-        versionName = "1.0.2"
+        versionCode = 10
+        versionName = "1.0.3"
 
         buildConfigField("String", "SUPABASE_URL", "\"$supabaseUrl\"")
         buildConfigField("String", "SUPABASE_ANON_KEY", "\"$supabaseAnonKey\"")
@@ -36,7 +36,7 @@ android {
         buildConfigField("String", "DEVELOPER_NAME", "\"$developerName\"")
 
         ndk {
-            abiFilters += "arm64-v8a"
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
 
         vectorDrawables {
